@@ -512,6 +512,32 @@ func TestExtractServerGroups(t *testing.T) {
 	}
 }
 
+func TestResolveEmbedHostAcceptsOnlyObservedPlayers(t *testing.T) {
+	for embed, host := range map[string]string{
+		"https://megaplay.buzz/stream/s-2/1/sub":     "megaplay",
+		"https://MegaPlay.Buzz/stream/s-2/1/sub":     "megaplay",
+		"https://en.embedz.net/watch?v=8104":         "embedz",
+		"https://megaplay.buzz.evil.test/stream":     "",
+		"https://evilmegaplay.buzz/stream":           "",
+		"https://notmegaplay.x/stream":               "",
+		"https://megaplay.evil.test/stream":          "",
+		"https://cdn.megaplay.buzz/stream":           "",
+		"https://megaplay-1.buzz/stream":             "",
+		"https://embedz.net/watch?v=1":               "",
+		"https://fr.embedz.net/watch?v=1":            "",
+		"https://en.embedz.net.evil.test/watch?v=1":  "",
+		"http://megaplay.buzz/stream/s-2/1/sub":      "",
+		"https://user@megaplay.buzz/stream/s-2/1/su": "",
+		"https://megaplay.buzz:8443/stream/s-2/1/su": "",
+		"https://unknown.test/x":                     "",
+		"://bad":                                     "",
+	} {
+		if got := resolveEmbedHost(embed); got != host {
+			t.Fatalf("resolveEmbedHost(%q) = %q, want %q", embed, got, host)
+		}
+	}
+}
+
 func TestStreamsRefuseMismatchedPagesAndTranslations(t *testing.T) {
 	for _, test := range []struct {
 		name, page, want string
@@ -521,6 +547,7 @@ func TestStreamsRefuseMismatchedPagesAndTranslations(t *testing.T) {
 		{"translation", episodePage(1, serverGroup{"dub", []string{"https://megaplay.buzz/stream/s-2/1/sub"}}), "does not match the requested translation"},
 		{"empty", episodePage(1, serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/1/sub"}}), "no AniNeko dub streams"},
 		{"unsupported", episodePage(1, serverGroup{"dub", []string{"https://unknown.test/embed"}}), "no playable AniNeko streams for episode 1"},
+		{"look-alike host", episodePage(1, serverGroup{"dub", []string{"https://megaplay.buzz.evil.test/stream/s-2/1/dub", "https://en.embedz.net.evil.test/watch?v=1"}}), "no playable AniNeko streams for episode 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

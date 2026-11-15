@@ -207,20 +207,18 @@ func normalizeTranslation(value string) string {
 	return "sub"
 }
 
+// embedHosts lists the exact player hosts AniNeko's server lists link to.
+var embedHosts = map[string]string{
+	"megaplay.buzz": "megaplay",
+	"en.embedz.net": "embedz",
+}
+
 func resolveEmbedHost(raw string) string {
 	parsed, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Port() != "" {
 		return ""
 	}
-	host := strings.ToLower(parsed.Hostname())
-	switch {
-	case strings.Contains(host, "megaplay."):
-		return "megaplay"
-	case strings.Contains(host, "embedz."):
-		return "embedz"
-	default:
-		return ""
-	}
+	return embedHosts[strings.ToLower(parsed.Hostname())]
 }
 
 func slugFromWatchURL(raw string) string {
