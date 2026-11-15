@@ -21,6 +21,7 @@ import (
 
 	"tarragon-anime/internal/browser"
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/megaplay"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -60,7 +61,7 @@ type Client struct {
 	episodeCache map[string]episodeEntry
 
 	proxyMu sync.Mutex
-	proxy   *mediaProxy
+	proxy   *megaplay.Proxy
 	closed  bool
 }
 

@@ -3,8 +3,6 @@ package anineko
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,49 +13,36 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
-)
 
-const megaPlayScript = `old="stream/getSources"; next="stream/getSourcesNew"; mode="AES-CBC";
-	key=String(e.pick(["trustAesKey","TRUST_AES_KEY"],"fixture-key"));
-	iv=String(e.pick(["trustAesIv","TRUST_AES_IV"],"0123456789abcdef"));
-	noise=new TextEncoder().encode(String(t));`
+	"tarragon-anime/internal/provider/megaplay"
+	"tarragon-anime/internal/provider/megaplay/megaplaytest"
+)
 
 var segmentPayload = bytes.Repeat([]byte{0x47}, 188*2)
 
-func fixtureCipher() *sourceCipher {
-	var codec sourceCipher
-	copy(codec.key[:], "fixture-key")
-	copy(codec.iv[:], "0123456789abcdef")
-	return &codec
-}
-
-func encryptFixture(t *testing.T, codec *sourceCipher, value string) string {
+func encryptFixture(t *testing.T, value string) string {
 	t.Helper()
-	block, err := aes.NewCipher(codec.key[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	padding := aes.BlockSize - len(value)%aes.BlockSize
-	body := append([]byte(value), bytes.Repeat([]byte{byte(padding)}, padding)...)
-	cipher.NewCBCEncrypter(block, codec.iv[:]).CryptBlocks(body, body)
-	return base64.RawURLEncoding.EncodeToString(body)
+	return megaplaytest.Encrypt(t, megaplaytest.Key, megaplaytest.IV, value)
 }
 
-// hostTransport sends every *.test host to the fixture server while keeping
-// the original URL as the response's request, as a real redirect chain would.
+// hostTransport sends every non-loopback request to the fixture server, so
+// fixtures can use the real allowlisted player hosts without reaching them.
+// The original URL is kept as the response's request, as a real redirect chain
+// would report. Loopback requests reach the fixture server or local proxy.
 type hostTransport struct {
 	target string
 }
 
 func (h hostTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if !strings.HasSuffix(request.URL.Hostname(), ".test") {
-		return http.DefaultTransport.RoundTrip(request)
-	}
 	target, err := url.Parse(h.target)
 	if err != nil {
 		return nil, err
+	}
+	if request.URL.Hostname() == "127.0.0.1" {
+		return http.DefaultTransport.RoundTrip(request)
 	}
 	clone := request.Clone(request.Context())
 	clone.URL.Scheme, clone.URL.Host = target.Scheme, target.Host
@@ -90,8 +75,21 @@ func episodePage(number int, groups ...serverGroup) string {
 	return page.String()
 }
 
+// The shape MegaPlay serves for multi-audio releases: one master for both
+// translations, with separate audio renditions.
+const multiAudioMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Japanese",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ja",URI="audio/ja.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="en",URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="German",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="de",URI="audio/de.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac"
+index-f1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac"
+index-f3.m3u8
+`
+
 // serveMegaPlay answers a minimal current MegaPlay player. The file id is the
-// route id followed by 1 for sub or 2 for dub; only sub has captions.
+// route id followed by 1 for sub or 2 for dub; only sub has captions. Route
+// ids starting with 88 use a shared multi-audio master and titled captions.
 func serveMegaPlay(t *testing.T, server *httptest.Server, w http.ResponseWriter, r *http.Request) bool {
 	t.Helper()
 	switch {
@@ -108,28 +106,46 @@ func serveMegaPlay(t *testing.T, server *httptest.Server, w http.ResponseWriter,
 			<div class="fix-area" id="megaplay-player"
 				data-id="%s%s" data-realid="%s" data-fileversion="0">`, parts[0], suffix, parts[0])
 	case r.URL.Path == "/lib/newclient.min.js":
-		io.WriteString(w, megaPlayScript)
+		io.WriteString(w, megaplaytest.ClientScript)
 	case r.URL.Path == "/stream/getSourcesNew":
 		id := r.URL.Query().Get("id")
-		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" || !strings.HasPrefix(r.Header.Get("Referer"), "https://megaplay.test/") {
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" || !strings.HasPrefix(r.Header.Get("Referer"), "https://megaplay.buzz/") {
 			t.Errorf("source request lacks player context: %v", r.Header)
 		}
-		file, _ := json.Marshal(map[string]string{"file": server.URL + "/media/" + id + "/master.m3u8"})
-		var tracks []map[string]string
-		if strings.HasSuffix(id, "1") {
-			tracks = append(tracks,
-				map[string]string{"file": "https://subs.test/thumbnails.vtt", "kind": "thumbnails"},
-				map[string]string{"file": "https://subs.test/" + id + ".vtt", "label": "English", "kind": "captions"})
+		master := server.URL + "/media/" + id + "/master.m3u8"
+		var tracks []map[string]any
+		if strings.HasPrefix(id, "88") {
+			master = server.URL + "/multi/master.m3u8"
+			if strings.HasSuffix(id, "1") {
+				tracks = []map[string]any{
+					{"file": "https://subs.test/signs.vtt", "label": "English (English Signs & Songs [Group])", "kind": "captions", "default": true},
+					{"file": "https://subs.test/full.vtt", "label": "English (English 5.1 [Group])", "kind": "captions"},
+					{"file": "https://subs.test/dubtitles.vtt", "label": "English (English Dubtitles [Group])", "kind": "captions"},
+				}
+			}
+		} else if strings.HasSuffix(id, "1") {
+			tracks = []map[string]any{
+				{"file": "https://subs.test/thumbnails.vtt", "kind": "thumbnails"},
+				{"file": "https://subs.test/" + id + ".vtt", "label": "English", "kind": "captions"},
+			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"enc": encryptFixture(t, fixtureCipher(), string(file)), "tracks": tracks, "server": r.URL.Query().Get("s")})
+		file, _ := json.Marshal(map[string]string{"file": master})
+		json.NewEncoder(w).Encode(map[string]any{"enc": encryptFixture(t, string(file)), "tracks": tracks, "server": r.URL.Query().Get("s")})
+	case r.URL.Path == "/multi/master.m3u8":
+		io.WriteString(w, multiAudioMaster)
+	case strings.HasPrefix(r.URL.Path, "/multi/") && strings.HasSuffix(r.URL.Path, ".m3u8"):
+		name := strings.NewReplacer("/multi/", "", ".m3u8", "", "/", "-").Replace(r.URL.Path)
+		fmt.Fprintf(w, "#EXTM3U\n#EXTINF:4,\n%s/multi/seg/%s.jpg\n#EXT-X-ENDLIST\n", server.URL, name)
+	case strings.HasPrefix(r.URL.Path, "/multi/seg/"):
+		io.WriteString(w, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/multi/seg/"), ".jpg"))
 	case strings.HasPrefix(r.URL.Path, "/media/") && strings.HasSuffix(r.URL.Path, "/master.m3u8"):
 		io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1920x1080\n1080.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n720.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"iframes.m3u8\"\n")
 	case strings.HasPrefix(r.URL.Path, "/media/") && strings.HasSuffix(r.URL.Path, "0.m3u8"):
 		// Test the encrypted segment form as well as the plaintext form.
-		token := encryptFixture(t, fixtureCipher(), server.URL+"/segment.jpg?rendition="+url.QueryEscape(r.URL.Path))
+		token := encryptFixture(t, server.URL+"/segment.jpg?rendition="+url.QueryEscape(r.URL.Path))
 		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n/segment/%s\n#EXTINF:10,\n%s/segment.html\n#EXT-X-ENDLIST\n", token, server.URL)
 	case r.URL.Path == "/segment.jpg", r.URL.Path == "/segment.html":
-		if r.Header.Get("Referer") != "https://megaplay.test/" || r.Header.Get("User-Agent") != userAgent {
+		if r.Header.Get("Referer") != "https://megaplay.buzz/" || r.Header.Get("User-Agent") != userAgent {
 			t.Errorf("playback context missing: %v", r.Header)
 		}
 		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
@@ -150,17 +166,17 @@ func serveEmbedz(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
 	switch {
 	case r.URL.Path == "/watch":
 		v := r.URL.Query().Get("v")
-		fmt.Fprintf(w, `<html><title>Test Show Episode %s</title><head><link rel="canonical" href="https://embedz.test/test-show-episode-%s" /></head>
-			<body><div class="pembed"><iframe src="https://embedz.test/play/tok-%s" frameborder="0" allowfullscreen></iframe></div></body></html>`, v, v, v)
+		fmt.Fprintf(w, `<html><title>Test Show Episode %s</title><head><link rel="canonical" href="https://en.embedz.net/test-show-episode-%s" /></head>
+			<body><div class="pembed"><iframe src="https://player.test/play/tok-%s" frameborder="0" allowfullscreen></iframe></div></body></html>`, v, v, v)
 	case strings.HasPrefix(r.URL.Path, "/play/"):
-		if !strings.Contains(r.Header.Get("Referer"), "embedz.test/watch?v=") {
+		if !strings.HasPrefix(r.Header.Get("Referer"), "https://en.embedz.net/watch?v=") {
 			t.Errorf("Embedz player Referer = %q", r.Header.Get("Referer"))
 		}
 		token := strings.TrimPrefix(r.URL.Path, "/play/")
-		fmt.Fprintf(w, `<div id="player-wrap"><video id="player" playsinline><source src="https://embedz.test/stream/%s" type="video/mp4"></video></div>`, token)
+		fmt.Fprintf(w, `<div id="player-wrap"><video id="player" playsinline><source src="https://player.test/stream/%s" type="video/mp4"></video></div>`, token)
 	case strings.HasPrefix(r.URL.Path, "/stream/"):
 		token := strings.TrimPrefix(r.URL.Path, "/stream/")
-		if r.Header.Get("Referer") != "https://embedz.test/play/"+token {
+		if r.Header.Get("Referer") != "https://player.test/play/"+token {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return true
 		}
@@ -180,9 +196,16 @@ func serveEmbedz(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
 
 func TestMatchEpisodesAndMegaPlayStreams(t *testing.T) {
 	var server *httptest.Server
+	var servedMu sync.Mutex
+	var served string // Rendition of the last relayed segment.
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("User-Agent"); got != userAgent {
 			t.Errorf("User-Agent = %q, want %q", got, userAgent)
+		}
+		if r.URL.Path == "/segment.jpg" {
+			servedMu.Lock()
+			served = r.URL.Query().Get("rendition")
+			servedMu.Unlock()
 		}
 		if serveMegaPlay(t, server, w, r) {
 			return
@@ -209,8 +232,8 @@ func TestMatchEpisodesAndMegaPlayStreams(t *testing.T) {
 				<a class="ak-card" href="`+server.URL+`/watch/other-show/ep-7">Other</a>`)
 		case "/watch/test-show-season-2/ep-1":
 			io.WriteString(w, episodePage(1,
-				serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/77/sub", "//megaplay.test/stream/s-2/77/sub?s=tcdn"}},
-				serverGroup{"dub", []string{"https://megaplay.test/stream/s-2/77/dub"}}))
+				serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/77/sub", "//megaplay.buzz/stream/s-2/77/sub?s=tcdn"}},
+				serverGroup{"dub", []string{"https://megaplay.buzz/stream/s-2/77/dub"}}))
 		default:
 			t.Errorf("unexpected request: %s", r.URL)
 			http.NotFound(w, r)
@@ -260,7 +283,7 @@ func TestMatchEpisodesAndMegaPlayStreams(t *testing.T) {
 			}
 			cancel() // The service cancels all lookup contexts after selecting a winner.
 			stream := streams[0]
-			if stream.Source != "source-1" || stream.Subtitle != test.subtitle || stream.Headers["Referer"] != "https://megaplay.test/" {
+			if stream.Source != "source-1" || stream.Subtitle != test.subtitle || stream.Headers["Referer"] != "https://megaplay.buzz/" {
 				t.Fatalf("stream metadata = %#v", stream)
 			}
 			resp, err := http.Get(stream.URL)
@@ -272,7 +295,7 @@ func TestMatchEpisodesAndMegaPlayStreams(t *testing.T) {
 			if !strings.Contains(string(body), "0.ts") || !strings.Contains(string(body), "1.ts") || strings.Contains(string(body), "segment") {
 				t.Fatalf("playlist wasn't normalized: %s", body)
 			}
-			segment, _ := resourceURL(stream.URL, "0.ts")
+			segment, _ := megaplay.ResourceURL(stream.URL, "0.ts")
 			req, _ := http.NewRequest(http.MethodGet, segment, nil)
 			req.Header.Set("Range", "bytes=0-187")
 			req.Header.Set("Cookie", "unrelated=private")
@@ -285,22 +308,95 @@ func TestMatchEpisodesAndMegaPlayStreams(t *testing.T) {
 			if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Type") != "video/mp2t" || !bytes.Equal(body, segmentPayload[:188]) {
 				t.Fatalf("segment: status=%d headers=%v bytes=%d", resp.StatusCode, resp.Header, len(body))
 			}
-			token := strings.Split(strings.TrimPrefix(stream.URL, client.proxy.baseURL+"/"), "/")[0]
-			client.proxy.mu.RLock()
-			defer client.proxy.mu.RUnlock()
-			if got := client.proxy.entries[token].resources["0.ts"]; !strings.Contains(got, url.QueryEscape(test.rendition)) {
-				t.Fatalf("selected segment %q, want rendition %s", got, test.rendition)
+			servedMu.Lock()
+			defer servedMu.Unlock()
+			if served != test.rendition {
+				t.Fatalf("relayed rendition %s, want %s", served, test.rendition)
 			}
 		})
 	}
 }
 
+func TestMegaPlayMultiAudioAndTitledSubtitles(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/watch/show/ep-1" {
+			io.WriteString(w, episodePage(1,
+				serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/88/sub"}},
+				serverGroup{"dub", []string{"https://megaplay.buzz/stream/s-2/88/dub"}}))
+			return
+		}
+		if !serveMegaPlay(t, server, w, r) {
+			t.Errorf("unexpected request: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := NewClientWithBaseURL(&http.Client{Transport: hostTransport{target: server.URL}}, server.URL)
+	defer client.Close()
+	get := func(t *testing.T, raw string) string {
+		t.Helper()
+		resp, err := http.Get(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: %d", raw, resp.StatusCode)
+		}
+		return string(body)
+	}
+	for _, test := range []struct{ mode, quality, language, video, subtitle string }{
+		{"sub", "best", "ja", "index-f1", "https://subs.test/full.vtt"},
+		{"dub", "worst", "en", "index-f3", ""},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			streams, err := client.Streams(t.Context(), Episode{ShowID: "show", Number: 1}, test.mode, test.quality)
+			if err != nil || len(streams) != 1 {
+				t.Fatalf("Streams() = %#v, %v", streams, err)
+			}
+			stream := streams[0]
+			if stream.Subtitle != test.subtitle {
+				t.Fatalf("subtitle = %q, want %q", stream.Subtitle, test.subtitle)
+			}
+			master := get(t, stream.URL)
+			if !strings.Contains(master, `LANGUAGE="`+test.language+`"`) || strings.Count(master, "#EXT-X-MEDIA:") != 1 || strings.Contains(master, server.URL) {
+				t.Fatalf("local master:\n%s", master)
+			}
+			for name, want := range map[string]string{"video.m3u8": "0.ts", "audio.m3u8": "a0.ts"} {
+				if playlist := get(t, mustResolve(t, stream.URL, name)); !strings.Contains(playlist, "\n"+want+"\n") {
+					t.Fatalf("%s:\n%s", name, playlist)
+				}
+			}
+			if got := get(t, mustResolve(t, stream.URL, "0.ts")); got != test.video {
+				t.Fatalf("video segment = %q, want %q", got, test.video)
+			}
+			if got := get(t, mustResolve(t, stream.URL, "a0.ts")); got != "audio-"+test.language {
+				t.Fatalf("audio segment = %q, want audio-%s", got, test.language)
+			}
+		})
+	}
+}
+
+func mustResolve(t *testing.T, base, reference string) string {
+	t.Helper()
+	resolved, err := megaplay.ResourceURL(base, reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
 func TestMegaPlayForwardsServerChoice(t *testing.T) {
 	var server *httptest.Server
+	var serversMu sync.Mutex
 	var servers []string
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/stream/getSourcesNew" {
+			serversMu.Lock()
 			servers = append(servers, r.URL.Query().Get("s"))
+			serversMu.Unlock()
 		}
 		if !serveMegaPlay(t, server, w, r) {
 			t.Errorf("unexpected request: %s", r.URL)
@@ -311,15 +407,17 @@ func TestMegaPlayForwardsServerChoice(t *testing.T) {
 	client := NewClientWithBaseURL(&http.Client{Transport: hostTransport{target: server.URL}}, server.URL)
 	defer client.Close()
 	for _, embed := range []string{
-		"https://megaplay.test/stream/s-2/5/sub?s=tcdn",
-		"https://megaplay.test/stream/s-2/5/sub?s=bad%2Fvalue",
-		"https://megaplay.test/stream/s-2/5/sub",
+		"https://megaplay.buzz/stream/s-2/5/sub?s=tcdn",
+		"https://megaplay.buzz/stream/s-2/5/sub?s=bad%2Fvalue",
+		"https://megaplay.buzz/stream/s-2/5/sub",
 	} {
 		target := embedTarget{url: embed, referer: server.URL + "/watch/show/ep-1", episode: 1, translation: "sub", quality: "best"}
 		if _, err := client.resolveMegaPlay(t.Context(), target); err != nil {
 			t.Fatalf("resolveMegaPlay(%s) error = %v", embed, err)
 		}
 	}
+	serversMu.Lock()
+	defer serversMu.Unlock()
 	if !slices.Equal(servers, []string{"tcdn", "", ""}) {
 		t.Fatalf("forwarded servers = %q", servers)
 	}
@@ -395,14 +493,14 @@ func TestParseEpisodeNumbersUsesOnlyTheShowsRoutes(t *testing.T) {
 
 func TestExtractServerGroups(t *testing.T) {
 	page := episodePage(3,
-		serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/1/sub", "//en.embedz.test/watch?v=1", "https://megaplay.test/stream/s-2/1/sub", "file:///etc/passwd", "javascript:alert(1)"}},
-		serverGroup{"raw", []string{"https://megaplay.test/stream/s-2/1/raw"}},
-		serverGroup{"dub", []string{"https://megaplay.test/stream/s-2/1/dub"}},
+		serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/1/sub", "//en.embedz.net/watch?v=1", "https://megaplay.buzz/stream/s-2/1/sub", "file:///etc/passwd", "javascript:alert(1)"}},
+		serverGroup{"raw", []string{"https://megaplay.buzz/stream/s-2/1/raw"}},
+		serverGroup{"dub", []string{"https://megaplay.buzz/stream/s-2/1/dub"}},
 	) + `<div class="type" data-type="dub"><li data-link-id="https://plain.test/embed"></li><li data-link-id="!!!"></li></div>`
 	groups := extractServerGroups(page)
 	want := map[string][]string{
-		"sub": {"https://megaplay.test/stream/s-2/1/sub", "https://en.embedz.test/watch?v=1"},
-		"dub": {"https://megaplay.test/stream/s-2/1/dub", "https://plain.test/embed"},
+		"sub": {"https://megaplay.buzz/stream/s-2/1/sub", "https://en.embedz.net/watch?v=1"},
+		"dub": {"https://megaplay.buzz/stream/s-2/1/dub", "https://plain.test/embed"},
 	}
 	for kind, links := range want {
 		if !slices.Equal(groups[kind], links) {
@@ -412,26 +510,16 @@ func TestExtractServerGroups(t *testing.T) {
 	if number, ok := pageEpisodeNumber(page); !ok || number != 3 {
 		t.Fatalf("pageEpisodeNumber() = %d, %t", number, ok)
 	}
-	for embed, host := range map[string]string{
-		"https://megaplay.buzz/stream/s-2/1/sub": "megaplay",
-		"https://en.embedz.net/watch?v=8104":     "embedz",
-		"https://unknown.test/x":                 "",
-		"://bad":                                 "",
-	} {
-		if got := resolveEmbedHost(embed); got != host {
-			t.Fatalf("resolveEmbedHost(%q) = %q, want %q", embed, got, host)
-		}
-	}
 }
 
 func TestStreamsRefuseMismatchedPagesAndTranslations(t *testing.T) {
 	for _, test := range []struct {
 		name, page, want string
 	}{
-		{"episode", episodePage(2, serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/1/sub"}}), "does not confirm episode 1"},
-		{"missing number", `<div class="type" data-type="sub"><li data-link-id="aHR0cHM6Ly9tZWdhcGxheS50ZXN0L3N0cmVhbS9zLTIvMS9zdWI="></li></div>`, "does not confirm episode 1"},
-		{"translation", episodePage(1, serverGroup{"dub", []string{"https://megaplay.test/stream/s-2/1/sub"}}), "does not match the requested translation"},
-		{"empty", episodePage(1, serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/1/sub"}}), "no AniNeko dub streams"},
+		{"episode", episodePage(2, serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/1/sub"}}), "does not confirm episode 1"},
+		{"missing number", `<div class="type" data-type="sub"><li data-link-id="aHR0cHM6Ly9tZWdhcGxheS5idXp6L3N0cmVhbS9zLTIvMS9zdWI="></li></div>`, "does not confirm episode 1"},
+		{"translation", episodePage(1, serverGroup{"dub", []string{"https://megaplay.buzz/stream/s-2/1/sub"}}), "does not match the requested translation"},
+		{"empty", episodePage(1, serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/1/sub"}}), "no AniNeko dub streams"},
 		{"unsupported", episodePage(1, serverGroup{"dub", []string{"https://unknown.test/embed"}}), "no playable AniNeko streams for episode 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -458,7 +546,7 @@ func TestStreamsRefuseMismatchedPagesAndTranslations(t *testing.T) {
 func TestEmbedzStreamsUseTheValidatedMP4(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/watch/show/ep-3" {
-			io.WriteString(w, episodePage(3, serverGroup{"sub", []string{"//en.embedz.test/watch?v=3"}}))
+			io.WriteString(w, episodePage(3, serverGroup{"sub", []string{"//en.embedz.net/watch?v=3"}}))
 			return
 		}
 		if !serveEmbedz(t, w, r) {
@@ -475,7 +563,7 @@ func TestEmbedzStreamsUseTheValidatedMP4(t *testing.T) {
 		t.Fatalf("Streams() = %#v, %v", streams, err)
 	}
 	stream := streams[0]
-	if stream.URL != "https://embedz.test/videos/tok-3.mp4" || stream.Headers["Referer"] != "https://embedz.test/play/tok-3" || stream.Subtitle != "" || client.proxy != nil {
+	if stream.URL != "https://player.test/videos/tok-3.mp4" || stream.Headers["Referer"] != "https://player.test/play/tok-3" || stream.Subtitle != "" || client.proxy != nil {
 		t.Fatalf("stream = %#v", stream)
 	}
 	req, _ := http.NewRequest(http.MethodGet, stream.URL, nil)
@@ -493,63 +581,12 @@ func TestEmbedzStreamsUseTheValidatedMP4(t *testing.T) {
 	}
 
 	for _, test := range []struct{ embed, want string }{
-		{"https://embedz.test/watch?v=4", "episode 4, not 3"},
-		{"https://embedz.test/watch?v=html", "not an MP4"},
+		{"https://en.embedz.net/watch?v=4", "episode 4, not 3"},
+		{"https://en.embedz.net/watch?v=html", "not an MP4"},
 	} {
 		_, err := client.resolveEmbedz(t.Context(), embedTarget{url: test.embed, referer: server.URL, episode: 3, translation: "sub"})
 		if err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("resolveEmbedz(%s) error = %v, want %q", test.embed, err, test.want)
-		}
-	}
-}
-
-func TestSourceCipherRejectsDriftAndMalformedTokens(t *testing.T) {
-	for _, script := range []string{"", `"AES-CBC"; x.encode("key"); x.encode("short")`, `"AES-CBC"; x.encode("key"); x.encode("0123456789abcdef"); x.encode("extra")`} {
-		if _, err := parseSourceCipher(script); err == nil {
-			t.Fatalf("accepted unsupported cipher: %s", script)
-		}
-	}
-	codec, err := parseSourceCipher(`"AES-CBC"; x.encode("rotated-key"); x.encode("0123456789abcdef")`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codec.sourcesPath != "/stream/getSources" {
-		t.Fatalf("legacy source endpoint = %s", codec.sourcesPath)
-	}
-	for _, token := range []string{"", "not+base64", "YQ", strings.Repeat("A", 22)} {
-		if _, err := codec.decrypt(token); err == nil {
-			t.Fatalf("accepted malformed token %q", token)
-		}
-	}
-	plain, err := codec.decrypt(encryptFixture(t, codec, "https://cdn.test/rotated.m3u8"))
-	if err != nil || string(plain) != "https://cdn.test/rotated.m3u8" {
-		t.Fatalf("rotated cipher: %q, %v", plain, err)
-	}
-	var missing *sourceCipher
-	if _, err := missing.decrypt("token"); err == nil {
-		t.Fatal("decrypted without a cipher")
-	}
-}
-
-func TestCurrentSourceCipherRotatesAndRejectsAmbiguousDefaults(t *testing.T) {
-	codec, err := parseSourceCipher(megaPlayScript)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codec.sourcesPath != "/stream/getSourcesNew" || codec.key != fixtureCipher().key || codec.iv != fixtureCipher().iv {
-		t.Fatalf("current cipher = %+v", codec)
-	}
-	for _, invalid := range []string{
-		strings.ReplaceAll(megaPlayScript, "AES-CBC", "AES-GCM"),
-		strings.ReplaceAll(megaPlayScript, "trustAesKey", "unrecognizedKey"),
-		strings.ReplaceAll(megaPlayScript, "trustAesIv", "unrecognizedIV"),
-		strings.ReplaceAll(megaPlayScript, "0123456789abcdef", "short"),
-		strings.ReplaceAll(megaPlayScript, "fixture-key", strings.Repeat("a", 33)),
-		megaPlayScript + `other=e.pick(["trustAesKey","TRUST_AES_KEY"],"ambiguous");`,
-		megaPlayScript + `other=e.pick(["trustAesIv","TRUST_AES_IV"],"fedcba9876543210");`,
-	} {
-		if _, err := parseSourceCipher(invalid); err == nil {
-			t.Fatalf("accepted unsupported named cipher: %s", invalid)
 		}
 	}
 }
@@ -566,7 +603,7 @@ func TestMegaPlayRefusesPageCipherOverrides(t *testing.T) {
 			defer server.Close()
 			client := NewClientWithBaseURL(&http.Client{Transport: hostTransport{target: server.URL}}, server.URL)
 			defer client.Close()
-			_, err := client.resolveMegaPlay(t.Context(), embedTarget{url: "https://megaplay.test/stream/s-2/1/sub", translation: "sub"})
+			_, err := client.resolveMegaPlay(t.Context(), embedTarget{url: "https://megaplay.buzz/stream/s-2/1/sub", translation: "sub"})
 			if err == nil || !strings.Contains(err.Error(), "configuration override") {
 				t.Fatalf("ignored page cipher override: %v", err)
 			}
@@ -574,105 +611,40 @@ func TestMegaPlayRefusesPageCipherOverrides(t *testing.T) {
 	}
 }
 
-func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
-	playlist := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nsegment.jpg\n#EXT-X-ENDLIST\n"
-	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, nil)
-	if err != nil || resources["0.key"] != "https://cdn.test/media/key.bin" || resources["1.mp4"] != "https://cdn.test/media/init.mp4" || resources["2.m4s"] != "https://cdn.test/media/segment.jpg" {
-		t.Fatalf("rewritten resources: %v, %v", resources, err)
-	}
-	if !strings.Contains(body, `URI="0.key"`) || !strings.Contains(body, `URI="1.mp4"`) {
-		t.Fatalf("missing URI attributes: %s", body)
-	}
-	for _, invalid := range []string{
-		"<html>temporarily unavailable</html>",
-		"#EXTM3U\n#EXTINF:5,\nseg.jpg\n", // Live playlists must not be frozen.
-		"#EXTM3U\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\n#EXTINF:5,\n/segment/encrypted\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\n#EXTINF:5,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\nseg.jpg\n#EXT-X-ENDLIST\n",
-	} {
-		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, nil); err == nil {
-			t.Fatalf("accepted invalid media: %q", invalid)
-		}
-	}
-	for _, invalid := range []string{
-		"<html>gateway</html>",
-		"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nvideo.m3u8\n",
-		"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nfile:///etc/passwd\n",
-	} {
-		if _, err := selectPlaylist("https://cdn.test/master.m3u8", invalid, "best"); err == nil {
-			t.Fatalf("accepted invalid master: %q", invalid)
-		}
-	}
-	if selected, err := selectPlaylist("https://cdn.test/master.m3u8", playlist, "best"); err != nil || selected != "" {
-		t.Fatalf("media playlist selection = %q, %v", selected, err)
-	}
-}
-
-func TestChooseVariantUsesResolutionAndQuality(t *testing.T) {
-	variants := parseVariants("https://cdn.test/path/master.m3u8", "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720\r\n720.m3u8\r\n#EXT-X-STREAM-INF:BANDWIDTH=200,NAME=\"1080p\"\r\n1080.m3u8\r\n")
-	if got := chooseVariant(variants, "best").URL; got != "https://cdn.test/path/1080.m3u8" {
-		t.Fatalf("best variant = %q", got)
-	}
-	if got := chooseVariant(variants, "worst").URL; !strings.HasSuffix(got, "/720.m3u8") {
-		t.Fatalf("worst variant = %q", got)
-	}
-	for _, quality := range []string{"720p", "900", "480p"} {
-		if got := chooseVariant(variants, quality).URL; !strings.HasSuffix(got, "/720.m3u8") {
-			t.Fatalf("%s variant = %q, want 720p", quality, got)
-		}
-	}
-}
-
-func TestProxyBoundsCancellationAndClose(t *testing.T) {
+// Entry bounds and relaying are covered by the megaplay package; this checks
+// the client's ownership of its proxy.
+func TestProxyCancellationAndClose(t *testing.T) {
 	c := NewClient(nil)
 	defer c.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.publish(ctx, "playlist", nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
+	playlists := map[string]string{"stream.m3u8": "playlist"}
+	if _, err := c.publish(ctx, playlists, nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
 		t.Fatalf("cancelled publication created a proxy: %v", err)
 	}
-	var first, last string
-	for i := 0; i <= maxProxyEntries; i++ {
-		var err error
-		last, err = c.publish(t.Context(), "playlist", nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			first = last
-		}
+	winner, err := c.publish(t.Context(), playlists, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		method, url string
-		status      int
-	}{
-		{http.MethodGet, first, http.StatusNotFound},
-		{http.MethodGet, last, http.StatusOK},
-		{http.MethodGet, strings.TrimSuffix(last, "stream.m3u8") + "unknown.ts", http.StatusNotFound},
-		{http.MethodPost, last, http.StatusMethodNotAllowed},
-	} {
-		resp, err := http.DefaultClient.Do(must(http.NewRequest(test.method, test.url, nil)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != test.status {
-			t.Fatalf("%s %s status=%d want=%d", test.method, test.url, resp.StatusCode, test.status)
-		}
+	proxy := c.proxy
+	if _, err := c.publish(ctx, playlists, nil, nil); !errors.Is(err, context.Canceled) || c.proxy != proxy {
+		t.Fatalf("cancelled publication replaced the winner's proxy: %v", err)
+	}
+	resp, err := http.Get(winner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("winner status=%d", resp.StatusCode)
 	}
 	c.Close()
-	if _, err := c.publish(t.Context(), "playlist", nil, nil); err == nil {
+	if _, err := http.Get(winner); err == nil {
+		t.Fatal("closed client kept serving its proxy")
+	}
+	if _, err := c.publish(t.Context(), playlists, nil, nil); err == nil {
 		t.Fatal("closed client reopened the proxy")
 	}
-}
-
-func must[T any](value T, err error) T {
-	if err != nil {
-		panic(err)
-	}
-	return value
 }
 
 func TestClientSatisfiesProviderContract(t *testing.T) {

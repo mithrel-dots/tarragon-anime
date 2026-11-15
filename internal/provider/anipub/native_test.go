@@ -3,9 +3,6 @@ package anipub
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,23 +12,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/megaplay"
+	"tarragon-anime/internal/provider/megaplay/megaplaytest"
 )
 
-func encryptFixture(t *testing.T, codec *sourceCipher, value string) string {
+func encryptFixture(t *testing.T, value string) string {
 	t.Helper()
-	block, err := aes.NewCipher(codec.key[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	padding := aes.BlockSize - len(value)%aes.BlockSize
-	body := append([]byte(value), bytes.Repeat([]byte{byte(padding)}, padding)...)
-	cipher.NewCBCEncrypter(block, codec.iv[:]).CryptBlocks(body, body)
-	return base64.RawURLEncoding.EncodeToString(body)
+	return megaplaytest.Encrypt(t, megaplaytest.Key, megaplaytest.IV, value)
 }
 
 func TestNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T) {
@@ -44,10 +37,9 @@ func TestNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T) {
 
 func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, current bool) {
 	t.Helper()
-	var codec sourceCipher
-	copy(codec.key[:], "fixture-key")
-	copy(codec.iv[:], "0123456789abcdef")
 	var sources atomic.Int32
+	var servedMu sync.Mutex
+	var served string // Rendition of the last relayed segment.
 	payload := bytes.Repeat([]byte{0x47}, 188*3)
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,10 +55,7 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			fmt.Fprintf(w, `<script src="/lib/newclient.min.js?v=rotating"></script><div class="player" id="megaplay-player" data-id="%s"></div>`, id)
 		case "/lib/newclient.min.js":
 			if current {
-				fmt.Fprint(w, `old="stream/getSources"; next="stream/getSourcesNew"; mode="AES-CBC";
-					key=String(e.pick(["trustAesKey","TRUST_AES_KEY"],"fixture-key"));
-					iv=String(e.pick(["trustAesIv","TRUST_AES_IV"],"0123456789abcdef"));
-					noise=new TextEncoder().encode(String(t));`)
+				fmt.Fprint(w, megaplaytest.ClientScript)
 			} else {
 				fmt.Fprint(w, `key=(new TextEncoder).encode("fixture-key"); mode="AES-CBC"; iv=(new TextEncoder).encode("0123456789abcdef")`)
 			}
@@ -81,14 +70,14 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			}
 			file, _ := json.Marshal(map[string]string{"file": server.URL + "/media/" + id + "/master.m3u8"})
 			json.NewEncoder(w).Encode(map[string]any{
-				"enc":    encryptFixture(t, &codec, string(file)),
+				"enc":    encryptFixture(t, string(file)),
 				"tracks": []map[string]string{{"file": server.URL + "/subs.vtt", "label": "English", "kind": "captions"}},
 			})
 		case "/media/101/master.m3u8", "/media/102/master.m3u8":
 			fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080\n1080.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n720.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n360.m3u8\n")
 		case "/media/101/720.m3u8", "/media/101/1080.m3u8", "/media/102/360.m3u8":
 			// Test the encrypted segment form as well as the live plaintext form.
-			token := encryptFixture(t, &codec, server.URL+"/segment.jpg?quality="+url.QueryEscape(r.URL.Path))
+			token := encryptFixture(t, server.URL+"/segment.jpg?quality="+url.QueryEscape(r.URL.Path))
 			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n/segment/%s\n#EXT-X-ENDLIST\n", token)
 		case "/segment.jpg":
 			if r.Header.Get("Referer") != server.URL+"/" || r.Header.Get("User-Agent") != userAgent {
@@ -97,6 +86,9 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
 				t.Error("playback leaked credentials")
 			}
+			servedMu.Lock()
+			served = r.URL.Query().Get("quality")
+			servedMu.Unlock()
 			w.Header().Set("Content-Type", "image/jpeg")
 			http.ServeContent(w, r, "segment.jpg", time.Time{}, bytes.NewReader(payload))
 		default:
@@ -142,7 +134,7 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			if !strings.Contains(string(body), "0.ts") || strings.Contains(string(body), "segment/") {
 				t.Fatalf("playlist wasn't normalized: %s", body)
 			}
-			segment, _ := resourceURL(stream.URL, "0.ts")
+			segment := mustResolve(t, stream.URL, "0.ts")
 			req, _ := http.NewRequest(http.MethodGet, segment, nil)
 			req.Header.Set("Range", "bytes=0-187")
 			req.Header.Set("Cookie", "unrelated=private")
@@ -155,80 +147,22 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Type") != "video/mp2t" || !bytes.Equal(body, payload[:188]) {
 				t.Fatalf("segment: status=%d headers=%v bytes=%d", resp.StatusCode, resp.Header, len(body))
 			}
-			c.proxy.mu.RLock()
-			for _, entry := range c.proxy.entries {
-				if strings.Contains(entry.resources["0.ts"], url.QueryEscape(test.want)) {
-					c.proxy.mu.RUnlock()
-					before := sources.Load()
-					cached, err := c.Streams(t.Context(), ep, test.mode, test.quality)
-					if err != nil || cached[0].URL != stream.URL || before != sources.Load() {
-						t.Fatalf("native stream cache miss: %v", err)
-					}
-					c.InvalidateStreams(ep, test.mode, test.quality)
-					if _, ok := c.cachedStreams(ep, test.mode, test.quality); ok {
-						t.Fatal("invalidation missed the default episode value")
-					}
-					return
-				}
+			servedMu.Lock()
+			rendition := served
+			servedMu.Unlock()
+			if rendition != test.want {
+				t.Fatalf("wrong rendition selected: %s, want %s", rendition, test.want)
 			}
-			c.proxy.mu.RUnlock()
-			t.Fatalf("wrong rendition selected, want %s", test.want)
+			before := sources.Load()
+			cached, err := c.Streams(t.Context(), ep, test.mode, test.quality)
+			if err != nil || cached[0].URL != stream.URL || before != sources.Load() {
+				t.Fatalf("native stream cache miss: %v", err)
+			}
+			c.InvalidateStreams(ep, test.mode, test.quality)
+			if _, ok := c.cachedStreams(ep, test.mode, test.quality); ok {
+				t.Fatal("invalidation missed the default episode value")
+			}
 		})
-	}
-}
-
-func TestSourceCipherRejectsDriftAndMalformedTokens(t *testing.T) {
-	for _, script := range []string{"", `"AES-CBC"; x.encode("key"); x.encode("short")`, `"AES-CBC"; x.encode("key"); x.encode("0123456789abcdef"); x.encode("extra")`} {
-		if _, err := parseSourceCipher(script); err == nil {
-			t.Fatalf("accepted unsupported cipher: %s", script)
-		}
-	}
-	codec, err := parseSourceCipher(`"AES-CBC"; x.encode("rotated-key"); x.encode("0123456789abcdef")`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, token := range []string{"", "not+base64", "YQ", strings.Repeat("A", 22)} {
-		if _, err := codec.decrypt(token); err == nil {
-			t.Fatalf("accepted malformed token %q", token)
-		}
-	}
-	plain, err := codec.decrypt(encryptFixture(t, codec, "https://cdn.test/rotated.m3u8"))
-	if err != nil || string(plain) != "https://cdn.test/rotated.m3u8" {
-		t.Fatalf("rotated cipher: %q, %v", plain, err)
-	}
-}
-
-func TestCurrentSourceCipherRotatesAndRejectsAmbiguousDefaults(t *testing.T) {
-	script := `rewrite="stream/getSourcesNew"; mode="AES-CBC";
-		key=e.pick(["trustAesKey", "TRUST_AES_KEY"], "rotated\\key");
-		iv=e.pick(["trustAesIv", "TRUST_AES_IV"], "0123456789abcdef");
-		new TextEncoder().encode("unrelated");`
-	codec, err := parseSourceCipher(script)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codec.sourcesPath != "/stream/getSourcesNew" {
-		t.Fatalf("source endpoint = %s", codec.sourcesPath)
-	}
-	var expected sourceCipher
-	copy(expected.key[:], `rotated\key`)
-	copy(expected.iv[:], "0123456789abcdef")
-	plain, err := codec.decrypt(encryptFixture(t, &expected, `{"file":"https://cdn.test/rotated.m3u8"}`))
-	if err != nil || string(plain) != `{"file":"https://cdn.test/rotated.m3u8"}` {
-		t.Fatalf("rotated named cipher: %q, %v", plain, err)
-	}
-	for _, invalid := range []string{
-		strings.ReplaceAll(script, "AES-CBC", "AES-GCM"),
-		strings.ReplaceAll(script, "trustAesKey", "unrecognizedKey"),
-		strings.ReplaceAll(script, "trustAesIv", "unrecognizedIV"),
-		strings.ReplaceAll(script, "0123456789abcdef", "short"),
-		strings.ReplaceAll(script, `rotated\\key`, strings.Repeat("a", 33)),
-		script + `other=e.pick(["trustAesKey","TRUST_AES_KEY"],"ambiguous");`,
-		script + `other=e.pick(["trustAesIv","TRUST_AES_IV"],"fedcba9876543210");`,
-	} {
-		if _, err := parseSourceCipher(invalid); err == nil {
-			t.Fatalf("accepted unsupported named cipher: %s", invalid)
-		}
 	}
 }
 
@@ -257,31 +191,6 @@ func TestNativeSourceCipherRefusesPageOverrides(t *testing.T) {
 	}
 }
 
-func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
-	playlist := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nsegment.jpg\n#EXT-X-ENDLIST\n"
-	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, "", nil)
-	if err != nil || resources["0.key"] != "https://cdn.test/media/key.bin" || resources["1.mp4"] != "https://cdn.test/media/init.mp4" || resources["2.m4s"] != "https://cdn.test/media/segment.jpg" {
-		t.Fatalf("rewritten resources: %v, %v", resources, err)
-	}
-	if !strings.Contains(body, `URI="0.key"`) || !strings.Contains(body, `URI="1.mp4"`) {
-		t.Fatalf("missing URI attributes: %s", body)
-	}
-	for _, invalid := range []string{
-		"<html>temporarily unavailable</html>",
-		"#EXTM3U\n#EXTINF:5,\nseg.jpg\n", // Live playlists must not be frozen.
-		"#EXTM3U\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\n#EXTINF:5,\n/segment/encrypted\n#EXT-X-ENDLIST\n",
-		"#EXTM3U\n#EXTINF:5,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n",
-	} {
-		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, "", nil); err == nil {
-			t.Fatalf("accepted invalid media: %q", invalid)
-		}
-	}
-	if _, err := selectPlaylist("https://cdn.test/master.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",URI=\"audio.m3u8\"", "best", "sub"); err == nil {
-		t.Fatal("silently dropped a separate audio rendition")
-	}
-}
-
 // The shape MegaPlay serves for multi-audio releases such as Cowboy Bebop: one
 // master shared by the sub and dub players, with separate audio renditions.
 const multiAudioMaster = `#EXTM3U
@@ -297,9 +206,6 @@ index-f3.m3u8
 `
 
 func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
-	var codec sourceCipher
-	copy(codec.key[:], "fixture-key")
-	copy(codec.iv[:], "0123456789abcdef")
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := r.URL.Path; {
@@ -318,7 +224,7 @@ func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
 			file, _ := json.Marshal(map[string]string{"file": server.URL + "/anime/fixture/master.m3u8"})
 			subs := server.URL + "/subtitles/"
 			json.NewEncoder(w).Encode(map[string]any{
-				"enc": encryptFixture(t, &codec, string(file)),
+				"enc": encryptFixture(t, string(file)),
 				"tracks": []map[string]any{
 					{"file": subs + "signs.vtt", "label": "English (English Signs & Songs 5.1 [Fixture])", "kind": "captions"},
 					{"file": subs + "stereo.vtt", "label": "English (English 2.0 [Fixture])", "kind": "captions"},
@@ -393,103 +299,16 @@ func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
 
 func mustResolve(t *testing.T, base, reference string) string {
 	t.Helper()
-	resolved, err := resourceURL(base, reference)
+	resolved, err := megaplay.ResourceURL(base, reference)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return resolved
 }
 
-func TestSelectPlaylistAudioRenditions(t *testing.T) {
-	const base = "https://cdn.test/anime/master.m3u8"
-	media := func(lang, name, def, uri string) string {
-		return fmt.Sprintf("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=%q,DEFAULT=%s,LANGUAGE=%q,URI=%q\n", name, def, lang, uri)
-	}
-	const variant = "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aac\"\nvideo.m3u8\n"
-	for _, test := range []struct {
-		name, master, translation, audio string
-	}{
-		{"sub ignores dub default", media("en", "English", "YES", "en.m3u8") + media("ja", "Japanese", "NO", "ja.m3u8") + variant, "sub", "ja.m3u8"},
-		{"dub", media("ja", "Japanese", "YES", "ja.m3u8") + media("en", "English", "NO", "en.m3u8") + variant, "dub", "en.m3u8"},
-		{"donghua original audio", media("zh", "Chinese", "YES", "zh.m3u8") + media("en", "English", "NO", "en.m3u8") + variant, "sub", "zh.m3u8"},
-		{"Japanese before Chinese", media("zh", "Chinese", "YES", "zh.m3u8") + media("ja", "Japanese", "NO", "ja.m3u8") + variant, "sub", "ja.m3u8"},
-		{"ISO 639-2 and regions", media("jpn", "Track 1", "NO", "ja.m3u8") + media("eng-US", "Track 2", "NO", "en.m3u8") + variant, "dub", "en.m3u8"},
-		{"name without language", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Japanese 2.0\",URI=\"ja.m3u8\"\n" + variant, "sub", "ja.m3u8"},
-		{"prefers default duplicate", media("en", "English", "NO", "en-1.m3u8") + media("en", "English 5.1", "YES", "en-2.m3u8") + variant, "dub", "en-2.m3u8"},
-		{"first duplicate", media("ja", "Japanese", "NO", "ja-1.m3u8") + media("ja", "Japanese", "NO", "ja-2.m3u8") + variant, "sub", "ja-1.m3u8"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			selected, err := selectPlaylist(base, "#EXTM3U\n"+test.master, "best", test.translation)
-			if err != nil || selected.video != "https://cdn.test/anime/video.m3u8" || selected.audio != "https://cdn.test/anime/"+test.audio || selected.bandwidth != 800000 {
-				t.Fatalf("selected %+v, %v", selected, err)
-			}
-		})
-	}
-
-	groups := "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",LANGUAGE=\"ja\",URI=\"hi/ja.m3u8\"\n" +
-		"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"lo\",LANGUAGE=\"ja\",URI=\"lo/ja.m3u8\"\n" +
-		"#EXT-X-STREAM-INF:RESOLUTION=1920x1080,AUDIO=\"hi\"\n1080.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=640x360,AUDIO=\"lo\"\n360.m3u8\n"
-	if selected, err := selectPlaylist(base, "#EXTM3U\n"+groups, "worst", "sub"); err != nil || selected.audio != "https://cdn.test/anime/lo/ja.m3u8" || selected.video != "https://cdn.test/anime/360.m3u8" {
-		t.Fatalf("variant audio group: %+v, %v", selected, err)
-	}
-	if selected, err := selectPlaylist(base, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\nmuxed.m3u8\n", "best", "dub"); err != nil || selected.audio != "" || selected.video != "https://cdn.test/anime/muxed.m3u8" {
-		t.Fatalf("muxed rendition: %+v, %v", selected, err)
-	}
-
-	for _, test := range []struct{ name, master, translation string }{
-		{"sub without original audio", media("en", "English", "YES", "en.m3u8") + media("de", "German", "NO", "de.m3u8") + variant, "sub"},
-		{"dub without English audio", media("ja", "Japanese", "YES", "ja.m3u8") + variant, "dub"},
-		{"missing audio group", "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"aac\"\nvideo.m3u8\n", "sub"},
-		{"muxed audio rendition", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"ja\"\n" + variant, "sub"},
-		{"subtitle rendition", media("ja", "Japanese", "YES", "ja.m3u8") + "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n" + variant, "sub"},
-		{"subtitle group", media("ja", "Japanese", "YES", "ja.m3u8") + "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"aac\",SUBTITLES=\"subs\"\nvideo.m3u8\n", "sub"},
-		{"unterminated attribute", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"ja\",URI=\"ja.m3u8\n" + variant, "sub"},
-		{"duplicate attribute", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"en\",LANGUAGE=\"ja\",URI=\"ja.m3u8\"\n" + variant, "sub"},
-		{"unsafe audio URI", media("ja", "Japanese", "YES", "file:///etc/passwd") + variant, "sub"},
-		{"session key", "#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key\"\n" + media("ja", "Japanese", "YES", "ja.m3u8") + variant, "sub"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if selected, err := selectPlaylist(base, "#EXTM3U\n"+test.master, "best", test.translation); err == nil {
-				t.Fatalf("accepted unsupported master: %+v", selected)
-			}
-		})
-	}
-}
-
-func TestFullEnglishSubtitle(t *testing.T) {
-	track := func(file, label string, def bool) sourceTrack {
-		return sourceTrack{File: file, Label: label, Kind: "captions", Default: def}
-	}
-	for _, test := range []struct {
-		name   string
-		tracks []sourceTrack
-		want   string
-	}{
-		{"bare English", []sourceTrack{track("full.vtt", "English", false)}, "full.vtt"},
-		{"bare English beats titled default", []sourceTrack{track("titled.vtt", "English (Full [Group])", true), track("bare.vtt", "english", false)}, "bare.vtt"},
-		{"default full track", []sourceTrack{track("stereo.vtt", "English (English 2.0 [Group])", false), track("surround.vtt", "English (English 5.1 [Group])", true)}, "surround.vtt"},
-		{"first full track", []sourceTrack{track("signs.vtt", "English (Signs & Songs)", true), track("first.vtt", "English (English 5.1)", false), track("second.vtt", "English (English 2.0)", false)}, "first.vtt"},
-		{"partial tracks only", []sourceTrack{
-			track("signs.vtt", "English (English Signs & Songs 5.1 [Group])", true),
-			track("songs.vtt", "English (Songs)", false),
-			track("forced.vtt", "English (Forced)", false),
-			track("dub.vtt", "English (English Dubtitles [Group])", false),
-			track("german.vtt", "German (German [Group])", false),
-			track("other.vtt", "Englishish", false),
-			{File: "thumbs.vtt", Label: "English", Kind: "thumbnails"},
-			{Label: "English", Kind: "captions"},
-		}, ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got, ok := fullEnglishSubtitle(test.tracks)
-			if got != test.want || ok != (test.want != "") {
-				t.Fatalf("fullEnglishSubtitle() = %q, %t; want %q", got, ok, test.want)
-			}
-		})
-	}
-}
-
-func TestProxyBoundsCancellationAndClose(t *testing.T) {
+// Entry bounds and relaying are covered by the megaplay package; this checks
+// the client's ownership of its proxy.
+func TestProxyCancellationAndClose(t *testing.T) {
 	c := NewClient(nil)
 	defer c.Close()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -498,31 +317,22 @@ func TestProxyBoundsCancellationAndClose(t *testing.T) {
 	if _, err := c.publish(ctx, playlists, nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
 		t.Fatalf("cancelled publication created a proxy: %v", err)
 	}
-	var first, last string
-	for i := 0; i <= maxProxyEntries; i++ {
-		var err error
-		last, err = c.publish(t.Context(), playlists, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			first = last
-		}
+	published, err := c.publish(t.Context(), playlists, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		url    string
-		status int
-	}{{first, 404}, {last, 200}, {strings.TrimSuffix(last, "stream.m3u8") + "unknown.ts", 404}} {
-		resp, err := http.Get(test.url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != test.status {
-			t.Fatalf("status=%d want=%d", resp.StatusCode, test.status)
-		}
+	resp, err := http.Get(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("published playlist status=%d", resp.StatusCode)
 	}
 	c.Close()
+	if _, err := http.Get(published); err == nil {
+		t.Fatal("closed client kept serving its proxy")
+	}
 	if _, err := c.publish(t.Context(), playlists, nil, nil); err == nil {
 		t.Fatal("closed client reopened the proxy")
 	}

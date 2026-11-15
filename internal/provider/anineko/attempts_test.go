@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"tarragon-anime/internal/provider/megaplay/megaplaytest"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -24,8 +25,8 @@ func (f attemptTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 	for host, embeds := range map[string][2]string{
-		"megaplay": {"https://megaplay.test/stream/s-2/9/sub?token=failure-secret", "https://megaplay.test/stream/s-2/7/sub?token=query-secret"},
-		"embedz":   {"https://embedz.test/watch?v=1&token=failure-secret", "https://embedz.test/watch?v=1&token=query-secret"},
+		"megaplay": {"https://megaplay.buzz/stream/s-2/9/sub?token=failure-secret", "https://megaplay.buzz/stream/s-2/7/sub?token=query-secret"},
+		"embedz":   {"https://en.embedz.net/watch?v=1&token=failure-secret", "https://en.embedz.net/watch?v=1&token=query-secret"},
 	} {
 		t.Run(host, func(t *testing.T) {
 			failure, winner := embeds[0], embeds[1]
@@ -35,7 +36,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 					io.WriteString(w, episodePage(1, serverGroup{"sub", []string{
 						"https://unknown.test/secret?token=unsupported-secret", "https://unknown.test/secret?token=unsupported-secret",
 						failure, failure, winner,
-						"https://megaplay.test/stream/s-2/8/sub?never-attempted", "https://unknown.test/never-attempted",
+						"https://megaplay.buzz/stream/s-2/8/sub?never-attempted", "https://unknown.test/never-attempted",
 					}}))
 					return
 				}
@@ -53,7 +54,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 			}))
 			defer server.Close()
 			jar, _ := cookiejar.New(nil)
-			for _, origin := range []string{"https://megaplay.test", "https://embedz.test"} {
+			for _, origin := range []string{"https://megaplay.buzz", "https://en.embedz.net"} {
 				cookieURL, _ := url.Parse(origin)
 				jar.SetCookies(cookieURL, []*http.Cookie{{Name: "session", Value: "cookie-secret"}})
 			}
@@ -114,7 +115,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 					t.Fatalf("subtitle = %q", stream.Subtitle)
 				}
 				playlist := strings.Fields(string(get(stream.URL)))
-				segmentURL := resolvePlaylistURL(stream.URL, playlist[len(playlist)-2])
+				segmentURL := mustResolve(t, stream.URL, playlist[len(playlist)-2])
 				if body := get(segmentURL); !bytes.Equal(body, segmentPayload) {
 					t.Fatalf("segment payload = %d bytes", len(body))
 				}
@@ -148,7 +149,7 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 				body := ""
 				switch r.URL.Path {
 				case "/watch/show/ep-1":
-					body = episodePage(1, serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/1/sub?token=query-secret", "https://megaplay.test/stream/s-2/2/sub?never-attempted"}})
+					body = episodePage(1, serverGroup{"sub", []string{"https://megaplay.buzz/stream/s-2/1/sub?token=query-secret", "https://megaplay.buzz/stream/s-2/2/sub?never-attempted"}})
 				case "/stream/s-2/1/sub":
 					if phase == "timeout" {
 						<-ctx.Done()
@@ -160,11 +161,11 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 					}
 					body = `<script src="/lib/newclient.min.js"></script><div id="megaplay-player" data-id="11">`
 				case "/lib/newclient.min.js":
-					body = megaPlayScript
+					body = megaplaytest.ClientScript
 				case "/stream/getSourcesNew":
 					file, _ := json.Marshal(map[string]string{"file": "https://media.test/secret/master.m3u8"})
 					encoded, _ := json.Marshal(map[string]any{
-						"enc":    encryptFixture(t, fixtureCipher(), string(file)),
+						"enc":    encryptFixture(t, string(file)),
 						"tracks": []map[string]string{{"file": "https://subs.test/a.vtt", "label": "English", "kind": "captions"}},
 					})
 					body = string(encoded)
@@ -212,38 +213,5 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestProxyRejectsCancelledPublicationWithoutAffectingWinner(t *testing.T) {
-	client := NewClient(nil)
-	defer client.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := client.publish(ctx, "playlist", nil, nil); !errors.Is(err, context.Canceled) || client.proxy != nil {
-		t.Fatalf("cancelled lookup created a proxy: %v", err)
-	}
-	if _, err := client.publish(t.Context(), "winner", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	proxy := client.proxy
-	if _, err := client.publish(ctx, "cancelled", nil, nil); !errors.Is(err, context.Canceled) || len(proxy.entries) != 1 || client.proxy != proxy {
-		t.Fatalf("cancelled lookup changed winner entries: %v", err)
-	}
-	ctx, cancel = context.WithCancel(t.Context())
-	defer cancel()
-	proxy.mu.Lock()
-	started := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		close(started)
-		_, err := client.publish(ctx, "cancelled", nil, nil)
-		done <- err
-	}()
-	<-started
-	cancel()
-	proxy.mu.Unlock()
-	if err := <-done; !errors.Is(err, context.Canceled) || len(proxy.entries) != 1 {
-		t.Fatalf("publish did not recheck cancellation after locking: %v", err)
 	}
 }

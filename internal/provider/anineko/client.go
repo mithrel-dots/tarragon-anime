@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/megaplay"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -41,7 +42,7 @@ type Client struct {
 	base    string
 	logger  *log.Logger
 	proxyMu sync.Mutex
-	proxy   *mediaProxy
+	proxy   *megaplay.Proxy
 	closed  bool
 }
 

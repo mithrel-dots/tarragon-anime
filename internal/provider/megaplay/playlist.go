@@ -1,4 +1,4 @@
-package anipub
+package megaplay
 
 import (
 	"context"
@@ -37,15 +37,54 @@ type playlistSelection struct {
 	bandwidth              int
 }
 
+// Prepare selects the requested rendition of a master playlist and normalizes
+// the media playlists for the loopback proxy. playlists always holds the entry
+// point, stream.m3u8; resources maps local names to upstream media URLs. A nil
+// cipher refuses encrypted segment URLs.
+func Prepare(ctx context.Context, fetch Fetch, master string, headers map[string]string, quality, translation string, codec *Cipher) (playlists, resources map[string]string, err error) {
+	body, base, err := fetch(ctx, master, headers)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected, err := selectPlaylist(base, string(body), quality, translation)
+	if err != nil {
+		return nil, nil, err
+	}
+	if selected.video != "" {
+		body, base, err = fetch(ctx, selected.video, headers)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	playlist, resources, err := rewriteMediaPlaylist(base, string(body), "", codec)
+	if err != nil {
+		return nil, nil, err
+	}
+	playlists = map[string]string{"stream.m3u8": playlist}
+	if selected.audio != "" {
+		body, base, err = fetch(ctx, selected.audio, headers)
+		if err != nil {
+			return nil, nil, err
+		}
+		audio, audioResources, err := rewriteMediaPlaylist(base, string(body), "a", codec)
+		if err != nil {
+			return nil, nil, err
+		}
+		maps.Copy(resources, audioResources)
+		playlists = map[string]string{"stream.m3u8": selected.localMaster(), "video.m3u8": playlist, "audio.m3u8": audio}
+	}
+	return playlists, resources, nil
+}
+
 // Select a rendition, preserving the user's quality preference. Releases with
 // several dubs list each language as a separate audio rendition; choose the
 // one for the requested translation, rather than silently dropping the audio
 // by handing over a video-only playlist.
 func selectPlaylist(base, body, quality, translation string) (playlistSelection, error) {
 	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") {
-		return playlistSelection{}, errors.New("AniPub response is not an HLS playlist")
+		return playlistSelection{}, errors.New("MegaPlay response is not an HLS playlist")
 	}
-	unsupported := errors.New("AniPub playlist uses unsupported alternate tracks or session parameters")
+	unsupported := errors.New("MegaPlay playlist uses unsupported alternate tracks or session parameters")
 	var variants []rendition
 	audio := map[string][]audioRendition{}
 	var pending *rendition
@@ -65,7 +104,7 @@ func selectPlaylist(base, body, quality, translation string) (playlistSelection,
 				return playlistSelection{}, unsupported
 			}
 			track := audioRendition{code: audioCode(attrs["LANGUAGE"], attrs["NAME"]), isDefault: attrs["DEFAULT"] == "YES"}
-			if track.url, err = resourceURL(base, attrs["URI"]); err != nil {
+			if track.url, err = ResourceURL(base, attrs["URI"]); err != nil {
 				return playlistSelection{}, err
 			}
 			audio[attrs["GROUP-ID"]] = append(audio[attrs["GROUP-ID"]], track)
@@ -83,7 +122,7 @@ func selectPlaylist(base, body, quality, translation string) (playlistSelection,
 			}
 			pending.bandwidth, _ = strconv.Atoi(attrs["BANDWIDTH"])
 		case pending != nil && line != "" && !strings.HasPrefix(line, "#"):
-			resolved, err := resourceURL(base, line)
+			resolved, err := ResourceURL(base, line)
 			if err != nil {
 				return playlistSelection{}, err
 			}
@@ -93,11 +132,11 @@ func selectPlaylist(base, body, quality, translation string) (playlistSelection,
 		}
 	}
 	if pending != nil {
-		return playlistSelection{}, errors.New("AniPub master has a missing rendition URL")
+		return playlistSelection{}, errors.New("MegaPlay master has a missing rendition URL")
 	}
 	if len(variants) == 0 {
 		if len(audio) > 0 {
-			return playlistSelection{}, errors.New("AniPub master has audio tracks but no video rendition")
+			return playlistSelection{}, errors.New("MegaPlay master has audio tracks but no video rendition")
 		}
 		return playlistSelection{}, nil // Already a media playlist.
 	}
@@ -137,7 +176,7 @@ func chooseVariant(variants []rendition, quality string) rendition {
 // another language: subbed playback must not quietly play a dub.
 func chooseAudio(group []audioRendition, translation string) (audioRendition, error) {
 	if len(group) == 0 {
-		return audioRendition{}, errors.New("AniPub master references a missing audio group")
+		return audioRendition{}, errors.New("MegaPlay master references a missing audio group")
 	}
 	wanted := []string{"en"}
 	if translation != "dub" {
@@ -154,7 +193,7 @@ func chooseAudio(group []audioRendition, translation string) (audioRendition, er
 			return *match, nil
 		}
 	}
-	return audioRendition{}, fmt.Errorf("AniPub master has no %s audio track for %s playback", strings.Join(wanted, "/"), translation)
+	return audioRendition{}, fmt.Errorf("MegaPlay master has no %s audio track for %s playback", strings.Join(wanted, "/"), translation)
 }
 
 // audioCode mirrors the MegaPlay player's own language normalization.
@@ -187,7 +226,7 @@ func audioCode(language, name string) string {
 // parseAttributes reads an HLS attribute list. Quoted values, such as CODECS,
 // may contain commas.
 func parseAttributes(list string) (map[string]string, error) {
-	invalid := errors.New("invalid AniPub playlist attributes")
+	invalid := errors.New("invalid MegaPlay playlist attributes")
 	attrs := make(map[string]string)
 	for list != "" {
 		key, rest, ok := strings.Cut(list, "=")
@@ -228,62 +267,26 @@ func (s playlistSelection) localMaster() string {
 		stream + "\nvideo.m3u8\n"
 }
 
-func (c *Client) prepareStream(ctx context.Context, stream Stream, quality, translation string, codec *sourceCipher) (Stream, error) {
-	body, base, err := c.resource(ctx, stream.URL, stream.Headers)
-	if err != nil {
-		return Stream{}, err
-	}
-	selected, err := selectPlaylist(base, string(body), quality, translation)
-	if err != nil {
-		return Stream{}, err
-	}
-	if selected.video != "" {
-		body, base, err = c.resource(ctx, selected.video, stream.Headers)
-		if err != nil {
-			return Stream{}, err
-		}
-	}
-	playlist, resources, err := rewriteMediaPlaylist(base, string(body), "", codec)
-	if err != nil {
-		return Stream{}, err
-	}
-	playlists := map[string]string{"stream.m3u8": playlist}
-	if selected.audio != "" {
-		body, base, err = c.resource(ctx, selected.audio, stream.Headers)
-		if err != nil {
-			return Stream{}, err
-		}
-		audio, audioResources, err := rewriteMediaPlaylist(base, string(body), "a", codec)
-		if err != nil {
-			return Stream{}, err
-		}
-		maps.Copy(resources, audioResources)
-		playlists = map[string]string{"stream.m3u8": selected.localMaster(), "video.m3u8": playlist, "audio.m3u8": audio}
-	}
-	stream.URL, err = c.publish(ctx, playlists, resources, stream.Headers)
-	return stream, err
-}
-
 // Local segment names carry their actual media type. MegaPlay's CDN serves TS
 // bytes from .jpg/.html/.js URLs; FFmpeg rejects those extensions even though
 // Chromium accepts them. Only resources named by this VOD playlist are proxied.
-func rewriteMediaPlaylist(base, body, prefix string, codec *sourceCipher) (string, map[string]string, error) {
+func rewriteMediaPlaylist(base, body, prefix string, codec *Cipher) (string, map[string]string, error) {
 	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") || !strings.Contains(body, "#EXT-X-ENDLIST") {
-		return "", nil, errors.New("AniPub source is not a complete VOD playlist")
+		return "", nil, errors.New("MegaPlay source is not a complete VOD playlist")
 	}
 	resources := make(map[string]string)
 	add := func(raw, extension string) (string, error) {
-		resolved, err := resourceURL(base, raw)
+		resolved, err := ResourceURL(base, raw)
 		if err != nil {
 			return "", err
 		}
 		u, _ := url.Parse(resolved)
 		if strings.HasPrefix(u.Path, "/segment/") {
-			plain, err := codec.decrypt(strings.TrimPrefix(u.Path, "/segment/"))
+			plain, err := codec.Decrypt(strings.TrimPrefix(u.Path, "/segment/"))
 			if err != nil {
 				return "", err
 			}
-			resolved, err = resourceURL(base, string(plain))
+			resolved, err = ResourceURL(base, string(plain))
 			if err != nil {
 				return "", err
 			}
@@ -303,7 +306,7 @@ func rewriteMediaPlaylist(base, body, prefix string, codec *sourceCipher) (strin
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"), strings.HasPrefix(line, "#EXT-X-DEFINE:"), strings.HasPrefix(line, "#EXT-X-MEDIA:"), strings.HasPrefix(line, "#EXT-X-SESSION-KEY:"):
-			return "", nil, errors.New("unsupported AniPub media playlist")
+			return "", nil, errors.New("unsupported MegaPlay media playlist")
 		case strings.HasPrefix(line, "#EXTINF:"):
 			pending = true
 		case strings.HasPrefix(line, "#EXT-X-MAP:"), strings.HasPrefix(line, "#EXT-X-KEY:"):
@@ -320,7 +323,7 @@ func rewriteMediaPlaylist(base, body, prefix string, codec *sourceCipher) (strin
 			}
 		case line != "" && !strings.HasPrefix(line, "#"):
 			if !pending {
-				return "", nil, errors.New("AniPub segment has no duration")
+				return "", nil, errors.New("MegaPlay segment has no duration")
 			}
 			name, err := add(line, segmentExtension)
 			if err != nil {
@@ -332,7 +335,7 @@ func rewriteMediaPlaylist(base, body, prefix string, codec *sourceCipher) (strin
 		}
 	}
 	if pending || segments == 0 {
-		return "", nil, errors.New("AniPub playlist has no complete media segments")
+		return "", nil, errors.New("MegaPlay playlist has no complete media segments")
 	}
 	return strings.Join(lines, "\n"), resources, nil
 }

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+
+	"tarragon-anime/internal/provider/megaplay"
 )
 
 var (
@@ -42,7 +44,7 @@ func (c *Client) resolveEmbedz(ctx context.Context, target embedTarget) (Stream,
 	if frame == nil {
 		return Stream{}, errors.New("Embedz player frame not found")
 	}
-	playerURL, err := resourceURL(embed, html.UnescapeString(frame[1]))
+	playerURL, err := megaplay.ResourceURL(embed, html.UnescapeString(frame[1]))
 	if err != nil {
 		return Stream{}, err
 	}
@@ -53,7 +55,7 @@ func (c *Client) resolveEmbedz(ctx context.Context, target embedTarget) (Stream,
 	var mediaURL string
 	for _, tag := range videoSourceTagRE.FindAllString(string(player), -1) {
 		if src := videoSourceSrcRE.FindStringSubmatch(tag); src != nil && videoSourceMP4RE.MatchString(tag) {
-			mediaURL, err = resourceURL(playerURL, html.UnescapeString(src[1]))
+			mediaURL, err = megaplay.ResourceURL(playerURL, html.UnescapeString(src[1]))
 			if err != nil {
 				return Stream{}, err
 			}
