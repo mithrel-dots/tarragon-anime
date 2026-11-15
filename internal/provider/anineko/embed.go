@@ -2,6 +2,7 @@ package anineko
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -11,12 +12,11 @@ import (
 )
 
 var (
-	bibiembMasterRE = regexp.MustCompile(`(?i)const\s+src\s*=\s*["'](https?://[^"']+/master\.m3u8[^"']*)["']`)
-	vibeMasterRE    = regexp.MustCompile(`(?i)const\s+src\s*=\s*["'](https?://[^"']+/public/stream/[^"']+/master\.m3u8[^"']*)["']`)
-	streamInfRE     = regexp.MustCompile(`(?m)^#EXT-X-STREAM-INF:([^\r\n]*)\r?\n([^\r\n#]+)`)
-	nameRE          = regexp.MustCompile(`(?i)(?:^|,)NAME="([^"]+)"`)
-	resolutionRE    = regexp.MustCompile(`(?i)(?:^|,)RESOLUTION=(\d+)x(\d+)`)
-	bandwidthRE     = regexp.MustCompile(`(?i)(?:^|,)BANDWIDTH=(\d+)`)
+	streamInfRE  = regexp.MustCompile(`(?m)^#EXT-X-STREAM-INF:([^\r\n]*)\r?\n([^\r\n#]+)`)
+	nameRE       = regexp.MustCompile(`(?i)(?:^|,)NAME="([^"]+)"`)
+	resolutionRE = regexp.MustCompile(`(?i)(?:^|,)RESOLUTION=(\d+)x(\d+)`)
+	bandwidthRE  = regexp.MustCompile(`(?i)(?:^|,)BANDWIDTH=(\d+)`)
+	uriRE        = regexp.MustCompile(`\bURI="([^"]+)"`)
 )
 
 type variant struct {
@@ -27,58 +27,64 @@ type variant struct {
 	order     int
 }
 
-func (c *Client) resolveBibiemb(ctx context.Context, embedURL, quality string) (Stream, error) {
-	page, err := c.fetchString(ctx, embedURL, c.base+"/")
+// prepareHLS selects the requested rendition and publishes a normalized VOD
+// playlist through the local proxy.
+func (c *Client) prepareHLS(ctx context.Context, stream Stream, quality string, codec *sourceCipher) (Stream, error) {
+	body, base, err := c.fetch(ctx, stream.URL, stream.Headers)
+	if err != nil {
+		return Stream{}, fmt.Errorf("load HLS playlist: %w", err)
+	}
+	selected, err := selectPlaylist(base, string(body), quality)
 	if err != nil {
 		return Stream{}, err
 	}
-	match := bibiembMasterRE.FindStringSubmatch(page)
-	if len(match) < 2 {
-		return Stream{}, fmt.Errorf("bibiemb master playlist not found")
+	if selected != "" {
+		body, base, err = c.fetch(ctx, selected, stream.Headers)
+		if err != nil {
+			return Stream{}, fmt.Errorf("load HLS rendition: %w", err)
+		}
 	}
-	masterURL := strings.TrimSpace(match[1])
-	playlist, err := c.fetchString(ctx, masterURL, embedURL)
+	playlist, resources, err := rewriteMediaPlaylist(base, string(body), codec)
 	if err != nil {
 		return Stream{}, err
 	}
-	streamURL := masterURL
-	if variants := parseVariants(masterURL, playlist); len(variants) > 0 {
-		streamURL = chooseVariant(variants, quality).URL
+	stream.URL, err = c.publish(ctx, playlist, resources, stream.Headers)
+	if err != nil {
+		return Stream{}, err
 	}
-	return Stream{
-		URL:      streamURL,
-		Headers:  map[string]string{"Referer": embedURL},
-		Subtitle: resolveEmbedResource(embedURL, resolveSubtitle(embedURL, page)),
-	}, nil
+	return stream, nil
 }
 
-func (c *Client) resolveVibeplayer(ctx context.Context, embedURL string) (Stream, error) {
-	page, err := c.fetchString(ctx, embedURL, c.base+"/")
-	if err != nil {
-		return Stream{}, err
+// selectPlaylist chooses a muxed rendition, preserving the user's quality
+// preference. Separate audio renditions would need a different master
+// rewrite, rather than silently dropping the audio. An empty result means the
+// body is already a media playlist.
+func selectPlaylist(base, body, quality string) (string, error) {
+	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") {
+		return "", errors.New("AniNeko response is not an HLS playlist")
 	}
-	match := vibeMasterRE.FindStringSubmatch(page)
-	if len(match) < 2 {
-		return Stream{}, fmt.Errorf("vibeplayer master playlist not found")
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#EXT-X-MEDIA:") || strings.HasPrefix(line, "#EXT-X-SESSION-KEY:") || strings.HasPrefix(line, "#EXT-X-DEFINE:") {
+			return "", errors.New("AniNeko playlist uses unsupported alternate tracks or session parameters")
+		}
 	}
-	masterURL := strings.TrimSpace(match[1])
-	proxy, err := c.vibeProxy(ctx)
-	if err != nil {
-		return Stream{}, err
+	if !strings.Contains(body, "#EXT-X-STREAM-INF:") {
+		return "", nil
 	}
-	proxyURL, err := proxy.register(ctx, masterURL, embedURL)
-	if err != nil {
-		return Stream{}, err
+	variants := parseVariants(base, body)
+	if len(variants) == 0 {
+		return "", errors.New("AniNeko master has a missing rendition URL")
 	}
-	return Stream{
-		URL:      proxyURL,
-		Headers:  map[string]string{"Referer": embedURL},
-		Subtitle: resolveEmbedResource(embedURL, resolveSubtitle(embedURL, page)),
-	}, nil
+	selected := chooseVariant(variants, quality).URL
+	if _, err := resourceURL(base, selected); err != nil {
+		return "", err
+	}
+	return selected, nil
 }
 
 func parseVariants(masterURL, playlist string) []variant {
-	matches := streamInfRE.FindAllStringSubmatch(playlist, -1)
+	matches := streamInfRE.FindAllStringSubmatch(strings.ReplaceAll(playlist, "\r\n", "\n"), -1)
 	variants := make([]variant, 0, len(matches))
 	for index, match := range matches {
 		if len(match) < 3 {
@@ -147,6 +153,79 @@ func qualityNumber(name string) int {
 	return 0
 }
 
+// Local segment names carry their actual media type. MegaPlay's CDN serves TS
+// bytes from .jpg/.html/.js URLs; FFmpeg rejects those extensions. Only
+// resources named by this VOD playlist are proxied.
+func rewriteMediaPlaylist(base, body string, codec *sourceCipher) (string, map[string]string, error) {
+	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") || !strings.Contains(body, "#EXT-X-ENDLIST") {
+		return "", nil, errors.New("AniNeko source is not a complete VOD playlist")
+	}
+	resources := make(map[string]string)
+	add := func(raw, extension string) (string, error) {
+		resolved, err := resourceURL(base, raw)
+		if err != nil {
+			return "", err
+		}
+		parsed, _ := url.Parse(resolved)
+		if strings.HasPrefix(parsed.Path, "/segment/") {
+			plain, err := codec.decrypt(strings.TrimPrefix(parsed.Path, "/segment/"))
+			if err != nil {
+				return "", err
+			}
+			resolved, err = resourceURL(base, string(plain))
+			if err != nil {
+				return "", err
+			}
+		}
+		name := fmt.Sprintf("%d.%s", len(resources), extension)
+		resources[name] = resolved
+		return name, nil
+	}
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	segmentExtension := "ts"
+	if strings.Contains(body, "#EXT-X-MAP:") {
+		segmentExtension = "m4s"
+	}
+	segments := 0
+	pending := false
+	for index, line := range lines {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"), strings.HasPrefix(line, "#EXT-X-DEFINE:"), strings.HasPrefix(line, "#EXT-X-MEDIA:"), strings.HasPrefix(line, "#EXT-X-SESSION-KEY:"):
+			return "", nil, errors.New("unsupported AniNeko media playlist")
+		case strings.HasPrefix(line, "#EXTINF:"):
+			pending = true
+		case strings.HasPrefix(line, "#EXT-X-MAP:"), strings.HasPrefix(line, "#EXT-X-KEY:"):
+			extension := "key"
+			if strings.HasPrefix(line, "#EXT-X-MAP:") {
+				extension = "mp4"
+			}
+			if match := uriRE.FindStringSubmatch(line); match != nil {
+				name, err := add(match[1], extension)
+				if err != nil {
+					return "", nil, err
+				}
+				lines[index] = strings.Replace(line, match[0], `URI="`+name+`"`, 1)
+			}
+		case line != "" && !strings.HasPrefix(line, "#"):
+			if !pending {
+				return "", nil, errors.New("AniNeko segment has no duration")
+			}
+			name, err := add(line, segmentExtension)
+			if err != nil {
+				return "", nil, err
+			}
+			lines[index] = name
+			segments++
+			pending = false
+		}
+	}
+	if pending || segments == 0 {
+		return "", nil, errors.New("AniNeko playlist has no complete media segments")
+	}
+	return strings.Join(lines, "\n"), resources, nil
+}
+
 func resolvePlaylistURL(rawBase, entry string) string {
 	base, err := url.Parse(rawBase)
 	if err != nil {
@@ -159,18 +238,23 @@ func resolvePlaylistURL(rawBase, entry string) string {
 	return base.ResolveReference(reference).String()
 }
 
-func resolveEmbedResource(embedURL, raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
+// resourceURL resolves a player reference and refuses anything but a plain
+// HTTP(S) URL, so a hostile page cannot point playback at local files.
+func resourceURL(base, reference string) (string, error) {
+	if strings.TrimSpace(reference) == "" || strings.ContainsAny(reference, "\r\n\t") {
+		return "", errors.New("empty or invalid AniNeko resource URL")
 	}
-	base, err := url.Parse(embedURL)
+	parsedBase, err := url.Parse(base)
 	if err != nil {
-		return raw
+		return "", err
 	}
-	reference, err := url.Parse(raw)
+	parsed, err := url.Parse(strings.TrimSpace(reference))
 	if err != nil {
-		return raw
+		return "", err
 	}
-	return base.ResolveReference(reference).String()
+	parsed = parsedBase.ResolveReference(parsed)
+	if (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" || parsed.User != nil {
+		return "", errors.New("unsupported AniNeko resource URL")
+	}
+	return parsed.String(), nil
 }

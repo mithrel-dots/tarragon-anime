@@ -3,6 +3,7 @@ package anineko
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -22,46 +23,41 @@ type attemptTransport func(*http.Request) (*http.Response, error)
 func (f attemptTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
-	for _, host := range []string{"bibiemb", "vibeplayer"} {
+	for host, embeds := range map[string][2]string{
+		"megaplay": {"https://megaplay.test/stream/s-2/9/sub?token=failure-secret", "https://megaplay.test/stream/s-2/7/sub?token=query-secret"},
+		"embedz":   {"https://embedz.test/watch?v=1&token=failure-secret", "https://embedz.test/watch?v=1&token=query-secret"},
+	} {
 		t.Run(host, func(t *testing.T) {
-			winner := "https://" + host + ".test/embed/winner?token=query-secret"
-			payload := []byte{0x47, 0x11, 0x22, 0x33}
+			failure, winner := embeds[0], embeds[1]
 			var server *httptest.Server
 			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/watch/show/ep-1":
-					io.WriteString(w, `<div data-id="sub"><div data-video="https://unknown.test/secret?token=unsupported-secret"></div><div data-video="https://unknown.test/secret?token=unsupported-secret"></div><div data-video="https://bibiemb.test/embed/failure?token=failure-secret"></div><div data-video="https://bibiemb.test/embed/failure?token=failure-secret"></div><div data-video="`+winner+`"></div><div data-video="https://bibiemb.test/never-attempted"></div><div data-video="https://unknown.test/never-attempted"></div></div>`)
-				case "/embed/failure":
+				if r.URL.Path == "/watch/show/ep-1" {
+					io.WriteString(w, episodePage(1, serverGroup{"sub", []string{
+						"https://unknown.test/secret?token=unsupported-secret", "https://unknown.test/secret?token=unsupported-secret",
+						failure, failure, winner,
+						"https://megaplay.test/stream/s-2/8/sub?never-attempted", "https://unknown.test/never-attempted",
+					}}))
+					return
+				}
+				if r.URL.Query().Get("token") == "failure-secret" {
 					if r.Header.Get("Cookie") != "session=cookie-secret" {
 						t.Errorf("missing fixture cookie: %q", r.Header.Get("Cookie"))
 					}
 					http.Error(w, "https://secret.test/?token=body-secret Authorization: Bearer header-secret Cookie: cookie-secret", http.StatusBadGateway)
-				case "/embed/winner":
-					io.WriteString(w, `const src = "`+server.URL+`/public/stream/path-secret/master.m3u8?sig=media-secret"; const subtitle = "https://subs.test/subtitle-secret.vtt";`)
-				case "/public/stream/path-secret/master.m3u8":
-					io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1920x1080\n1080.m3u8\n")
-				case "/public/stream/path-secret/1080.m3u8":
-					io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nsegment.ts\n")
-				case "/public/stream/path-secret/segment.ts":
-					if host == "vibeplayer" {
-						w.Write(append([]byte("PNG wrapper"), pngIENDMarker...))
-					}
-					w.Write(payload)
-				default:
-					t.Errorf("unexpected request: %s", r.URL.Path)
+					return
+				}
+				if strings.Contains(r.URL.RawQuery, "never-attempted") || (!serveMegaPlay(t, server, w, r) && !serveEmbedz(t, w, r)) {
+					t.Errorf("unexpected request: %s", r.URL)
 					http.NotFound(w, r)
 				}
 			}))
 			defer server.Close()
-			target, _ := url.Parse(server.URL)
 			jar, _ := cookiejar.New(nil)
-			cookieURL, _ := url.Parse("https://bibiemb.test")
-			jar.SetCookies(cookieURL, []*http.Cookie{{Name: "session", Value: "cookie-secret"}})
-			httpClient := &http.Client{Jar: jar, Transport: attemptTransport(func(r *http.Request) (*http.Response, error) {
-				clone := r.Clone(r.Context())
-				clone.URL.Scheme, clone.URL.Host = target.Scheme, target.Host
-				return http.DefaultTransport.RoundTrip(clone)
-			})}
+			for _, origin := range []string{"https://megaplay.test", "https://embedz.test"} {
+				cookieURL, _ := url.Parse(origin)
+				jar.SetCookies(cookieURL, []*http.Cookie{{Name: "session", Value: "cookie-secret"}})
+			}
+			httpClient := &http.Client{Jar: jar, Transport: hostTransport{target: server.URL}}
 			var logs bytes.Buffer
 			logger := log.New(&logs, "", 0)
 			client := NewClientWithBaseURL(httpClient, server.URL).WithLogger(logger)
@@ -75,7 +71,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 			}
 			cancel()
 			stream := streams[0]
-			if stream.Source != "source-3" || stream.Headers["Referer"] != winner || stream.Subtitle != "https://subs.test/subtitle-secret.vtt" {
+			if stream.Source != "source-3" {
 				t.Fatalf("unexpected winning metadata: %#v", stream)
 			}
 			for source, outcome := range map[string]string{
@@ -91,7 +87,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 			if strings.Count(logs.String(), "stream_attempt ") != 6 {
 				t.Fatalf("unexpected attempt logs: %s", logs.String())
 			}
-			for _, secret := range []string{"http://", "https://", "query-secret", "unsupported-secret", "failure-secret", "body-secret", "header-secret", "cookie-secret", "path-secret", "media-secret", "subtitle-secret", "token=", "Authorization", "Cookie", userAgent} {
+			for _, secret := range []string{"http://", "https://", "query-secret", "unsupported-secret", "failure-secret", "body-secret", "header-secret", "cookie-secret", "token=", "Authorization", "Cookie", userAgent} {
 				if strings.Contains(logs.String(), secret) {
 					t.Fatalf("logs leaked %q: %s", secret, logs.String())
 				}
@@ -102,7 +98,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 				for name, value := range stream.Headers {
 					req.Header.Set(name, value)
 				}
-				resp, err := http.DefaultClient.Do(req)
+				resp, err := (&http.Client{Transport: hostTransport{target: server.URL}}).Do(req)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -113,17 +109,17 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 				}
 				return body
 			}
-			variantURL := stream.URL
-			if host == "vibeplayer" {
-				master := get(stream.URL)
-				variantURL = chooseVariant(parseVariants(stream.URL, string(master)), "best").URL
-			} else if !strings.HasSuffix(variantURL, "/1080.m3u8") {
-				t.Fatalf("quality changed: %s", variantURL)
-			}
-			variant := strings.Fields(string(get(variantURL)))
-			segmentURL := resolvePlaylistURL(variantURL, variant[len(variant)-1])
-			if body := get(segmentURL); !bytes.Equal(body, payload) {
-				t.Fatalf("segment payload = %v, want %v", body, payload)
+			if host == "megaplay" {
+				if stream.Subtitle != "https://subs.test/71.vtt" {
+					t.Fatalf("subtitle = %q", stream.Subtitle)
+				}
+				playlist := strings.Fields(string(get(stream.URL)))
+				segmentURL := resolvePlaylistURL(stream.URL, playlist[len(playlist)-2])
+				if body := get(segmentURL); !bytes.Equal(body, segmentPayload) {
+					t.Fatalf("segment payload = %d bytes", len(body))
+				}
+			} else if body := get(stream.URL); !bytes.HasSuffix(body, segmentPayload) {
+				t.Fatalf("media payload = %d bytes", len(body))
 			}
 			repeated, err := client.Streams(t.Context(), Episode{ShowID: "show", Number: 1}, "sub", "best")
 			if err != nil || len(repeated) != 1 || repeated[0].Source != stream.Source {
@@ -149,8 +145,11 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 			calls := 0
 			httpClient := &http.Client{Transport: attemptTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				body := `<div data-id="sub"><div data-video="https://vibeplayer.test/embed?token=query-secret"></div><div data-video="https://bibiemb.test/never-attempted"></div></div>`
-				if r.URL.Path == "/embed" {
+				body := ""
+				switch r.URL.Path {
+				case "/watch/show/ep-1":
+					body = episodePage(1, serverGroup{"sub", []string{"https://megaplay.test/stream/s-2/1/sub?token=query-secret", "https://megaplay.test/stream/s-2/2/sub?never-attempted"}})
+				case "/stream/s-2/1/sub":
 					if phase == "timeout" {
 						<-ctx.Done()
 						return nil, ctx.Err()
@@ -159,10 +158,23 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 						cancel(streamlog.ErrWinnerSelected)
 						return nil, errors.New("https://secret.test/?token=query-secret Cookie: cookie-secret")
 					}
+					body = `<script src="/lib/newclient.min.js"></script><div id="megaplay-player" data-id="11">`
+				case "/lib/newclient.min.js":
+					body = megaPlayScript
+				case "/stream/getSourcesNew":
+					file, _ := json.Marshal(map[string]string{"file": "https://media.test/secret/master.m3u8"})
+					encoded, _ := json.Marshal(map[string]any{
+						"enc":    encryptFixture(t, fixtureCipher(), string(file)),
+						"tracks": []map[string]string{{"file": "https://subs.test/a.vtt", "label": "English", "kind": "captions"}},
+					})
+					body = string(encoded)
+				case "/secret/master.m3u8":
+					// Cancellation after the final upstream response must still
+					// prevent a losing lookup from publishing a proxy entry.
 					cancel(nil)
-					body = `const src = "https://media.test/public/stream/secret/master.m3u8"`
-				} else if r.URL.Path != "/watch/show/ep-1" {
-					t.Errorf("unexpected request: %s", r.URL.Path)
+					body = "#EXTM3U\n#EXTINF:10,\nsegment.ts\n#EXT-X-ENDLIST\n"
+				default:
+					t.Errorf("unexpected request: %s", r.URL)
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
@@ -203,23 +215,20 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 	}
 }
 
-func TestProxyRejectsCancelledRegistrationWithoutAffectingWinner(t *testing.T) {
+func TestProxyRejectsCancelledPublicationWithoutAffectingWinner(t *testing.T) {
 	client := NewClient(nil)
 	defer client.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := client.vibeProxy(ctx); !errors.Is(err, context.Canceled) || client.proxy != nil {
+	if _, err := client.publish(ctx, "playlist", nil, nil); !errors.Is(err, context.Canceled) || client.proxy != nil {
 		t.Fatalf("cancelled lookup created a proxy: %v", err)
 	}
-	proxy, err := client.vibeProxy(t.Context())
-	if err != nil {
+	if _, err := client.publish(t.Context(), "winner", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := proxy.register(t.Context(), "https://media.test/master.m3u8", "https://vibeplayer.test/embed"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := proxy.register(ctx, "https://media.test/cancelled.m3u8", "https://vibeplayer.test/embed"); !errors.Is(err, context.Canceled) || len(proxy.sessions) != 1 || client.proxy != proxy {
-		t.Fatalf("cancelled lookup changed winner sessions: %v", err)
+	proxy := client.proxy
+	if _, err := client.publish(ctx, "cancelled", nil, nil); !errors.Is(err, context.Canceled) || len(proxy.entries) != 1 || client.proxy != proxy {
+		t.Fatalf("cancelled lookup changed winner entries: %v", err)
 	}
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
@@ -228,13 +237,13 @@ func TestProxyRejectsCancelledRegistrationWithoutAffectingWinner(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := proxy.register(ctx, "https://media.test/cancelled.m3u8", "https://vibeplayer.test/embed")
+		_, err := client.publish(ctx, "cancelled", nil, nil)
 		done <- err
 	}()
 	<-started
 	cancel()
 	proxy.mu.Unlock()
-	if err := <-done; !errors.Is(err, context.Canceled) || len(proxy.sessions) != 1 {
-		t.Fatalf("register did not recheck cancellation after locking: %v", err)
+	if err := <-done; !errors.Is(err, context.Canceled) || len(proxy.entries) != 1 {
+		t.Fatalf("publish did not recheck cancellation after locking: %v", err)
 	}
 }

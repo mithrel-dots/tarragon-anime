@@ -1,10 +1,9 @@
-// Package anineko resolves anime from anineko.to. The catalogue and episode
-// pages are ordinary HTTP, while the two embed hosts need small, provider-local
-// adapters before their HLS can be handed to mpv.
+// Package anineko resolves anime from anineko.cc. The catalogue and episode
+// pages are ordinary HTTP, while the MegaPlay and Embedz players need small,
+// provider-local adapters before their media can be handed to mpv.
 package anineko
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,14 +22,9 @@ import (
 )
 
 const (
-	defaultBaseURL = "https://anineko.to"
+	defaultBaseURL = "https://anineko.cc"
 	userAgent      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
 	maxBody        = 8 << 20
-)
-
-var (
-	episodePathRE = regexp.MustCompile(`/ep-(\d+)`)
-	watchPathRE   = regexp.MustCompile(`/watch/([^/?#]+)`)
 )
 
 type (
@@ -47,8 +40,9 @@ type Client struct {
 	http    *http.Client
 	base    string
 	logger  *log.Logger
-	proxy   *vibeProxy
 	proxyMu sync.Mutex
+	proxy   *mediaProxy
+	closed  bool
 }
 
 // NewClient returns a client using the public AniNeko origin.
@@ -81,41 +75,14 @@ func (c *Client) WithLogger(logger *log.Logger) *Client {
 	return c
 }
 
-// Close releases the local segment proxy, if a vibeplayer stream created one.
-func (c *Client) Close() {
-	c.proxyMu.Lock()
-	proxy := c.proxy
-	c.proxy = nil
-	c.proxyMu.Unlock()
-	if proxy != nil {
-		proxy.close()
-	}
-}
-
 type searchResponse struct {
-	Success bool `json:"success"`
-	Results []struct {
-		Title string `json:"title"`
-		URL   string `json:"url"`
-		Image string `json:"image"`
-		Meta  string `json:"meta"`
-	} `json:"results"`
-}
-
-type searchResult struct {
-	Title string
-	URL   string
-	Image string
-	Meta  string
-}
-
-type embedPage struct {
-	URL  string
-	HTML string
+	Success bool   `json:"success"`
+	HTML    string `json:"html"`
 }
 
 // Match finds a conservative exact title match. AniNeko uses slugs as ids and
-// does not expose AniList ids, so aliases from AniList are tried in order.
+// does not expose AniList ids, so aliases from AniList are tried in order and
+// compared with the displayed and Japanese titles of each result.
 func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, _ string) (Anime, error) {
 	for _, query := range uniqueTitles(aliases) {
 		results, err := c.search(ctx, query)
@@ -125,7 +92,7 @@ func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, _ str
 		matches := map[string]searchResult{}
 		for _, result := range results {
 			slug := slugFromWatchURL(result.URL)
-			if slug == "" || normalizeTitle(result.Title) != normalizeTitle(query) {
+			if slug == "" || !result.matches(query) {
 				continue
 			}
 			matches[slug] = result
@@ -135,11 +102,10 @@ func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, _ str
 			continue
 		case 1:
 			for slug, result := range matches {
-				name := strings.TrimSpace(result.Title)
 				return Anime{
 					ID:        slug,
-					Name:      name,
-					English:   name,
+					Name:      result.Title,
+					English:   result.Title,
 					AniListID: mediaID,
 				}, nil
 			}
@@ -155,53 +121,36 @@ func (c *Client) search(ctx context.Context, query string) ([]searchResult, erro
 	if query == "" {
 		return nil, errors.New("AniNeko search query is empty")
 	}
-	endpoint := c.base + "/ajax/search?q=" + url.QueryEscape(query)
-	var payload searchResponse
-	if err := c.fetchJSON(ctx, http.MethodGet, endpoint, c.base+"/", nil, &payload); err != nil {
+	endpoint := c.base + "/wp-json/v1/aniwaves/search/suggestions?keyword=" + url.QueryEscape(query)
+	body, _, err := c.fetch(ctx, endpoint, map[string]string{"Referer": c.base + "/"})
+	if err != nil {
 		return nil, fmt.Errorf("search AniNeko: %w", err)
+	}
+	var payload searchResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("search AniNeko: decode response: %w: %s", err, compactBody(body))
 	}
 	if !payload.Success {
 		return nil, errors.New("AniNeko search failed")
 	}
-	results := make([]searchResult, 0, len(payload.Results))
-	for _, item := range payload.Results {
-		results = append(results, searchResult{
-			Title: strings.TrimSpace(item.Title),
-			URL:   strings.TrimSpace(item.URL),
-			Image: strings.TrimSpace(item.Image),
-			Meta:  strings.TrimSpace(item.Meta),
-		})
-	}
-	return results, nil
+	return parseSearchResults(payload.HTML), nil
 }
 
 // Episodes extracts episode numbers from the show's watch page. The page is
 // the source of truth because AniNeko does not expose a separate episode API.
-func (c *Client) Episodes(ctx context.Context, anime Anime, _ string) ([]Episode, error) {
+// Episodes marked unavailable for the requested translation are omitted.
+func (c *Client) Episodes(ctx context.Context, anime Anime, translation string) ([]Episode, error) {
 	slug := strings.TrimSpace(anime.ID)
 	if slug == "" {
 		return nil, errors.New("AniNeko episodes: show id is required")
 	}
-	html, err := c.fetchString(ctx, c.watchURL(slug, 0), c.base+"/")
+	page, _, err := c.fetch(ctx, c.watchURL(slug, 0), map[string]string{"Referer": c.base + "/"})
 	if err != nil {
 		return nil, fmt.Errorf("list AniNeko episodes: %w", err)
 	}
-	seen := map[int]bool{}
-	for _, match := range episodePathRE.FindAllStringSubmatch(html, -1) {
-		if len(match) < 2 {
-			continue
-		}
-		number, parseErr := strconv.Atoi(match[1])
-		if parseErr == nil && number > 0 {
-			seen[number] = true
-		}
-	}
-	if len(seen) == 0 {
-		return nil, fmt.Errorf("AniNeko returned no episodes for %q", slug)
-	}
-	numbers := make([]int, 0, len(seen))
-	for number := range seen {
-		numbers = append(numbers, number)
+	numbers := parseEpisodeNumbers(string(page), slug, normalizeTranslation(translation))
+	if len(numbers) == 0 {
+		return nil, fmt.Errorf("AniNeko returned no %s episodes for %q", normalizeTranslation(translation), slug)
 	}
 	sort.Ints(numbers)
 	episodes := make([]Episode, 0, len(numbers))
@@ -215,9 +164,9 @@ func (c *Client) Episodes(ctx context.Context, anime Anime, _ string) ([]Episode
 	return episodes, nil
 }
 
-// Streams resolves the first playable embed for the requested translation.
-// Soft subtitles use the embed's external track when available; hard subtitles
-// remain burned into the selected video stream.
+// Streams resolves the first playable embed for the requested translation, in
+// the site's server order. MegaPlay subtitles are soft; Embedz video is
+// hard-subbed.
 func (c *Client) Streams(ctx context.Context, episode Episode, translation, quality string) ([]Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -229,14 +178,18 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 	if episode.Number <= 0 {
 		return nil, fmt.Errorf("AniNeko streams: invalid episode number %d", episode.Number)
 	}
-	page, err := c.loadEmbedPage(ctx, slug, episode.Number)
+	translation = normalizeTranslation(translation)
+	pageURL := c.watchURL(slug, episode.Number)
+	page, _, err := c.fetch(ctx, pageURL, map[string]string{"Referer": c.watchURL(slug, 0)})
 	if err != nil {
 		return nil, fmt.Errorf("load AniNeko episode %d: %w", episode.Number, err)
 	}
-	groups := extractLangEmbedURLs(page.HTML)
-	embedURLs := embedURLsForMode(groups, translation)
+	if number, ok := pageEpisodeNumber(string(page)); !ok || number != episode.Number {
+		return nil, fmt.Errorf("AniNeko page does not confirm episode %d", episode.Number)
+	}
+	embedURLs := extractServerGroups(string(page))[translation]
 	if len(embedURLs) == 0 {
-		return nil, fmt.Errorf("no AniNeko %s streams for episode %d", normalizeTranslation(translation), episode.Number)
+		return nil, fmt.Errorf("no AniNeko %s streams for episode %d", translation, episode.Number)
 	}
 
 	var failures []error
@@ -245,18 +198,21 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		embedURL = c.absoluteURL(embedURL)
 		if seen[embedURL] {
 			continue
 		}
 		seen[embedURL] = true
 		id := fmt.Sprintf("source-%d", len(seen))
 		finish := streamlog.Start(ctx, id, "resolve")
-		if resolveEmbedHost(embedURL) == "" {
+		host := resolveEmbedHost(embedURL)
+		if host == "" {
 			finish("unavailable", "unsupported_source")
 			continue
 		}
-		stream, resolveErr := c.resolveEmbed(ctx, embedURL, quality)
+		stream, resolveErr := c.resolveEmbed(ctx, host, embedTarget{
+			url: embedURL, referer: pageURL, episode: episode.Number,
+			translation: translation, quality: quality,
+		})
 		if ctx.Err() != nil {
 			resolveErr = ctx.Err()
 		}
@@ -265,7 +221,7 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 			return nil, ctx.Err()
 		}
 		if resolveErr != nil {
-			failures = append(failures, resolveErr)
+			failures = append(failures, fmt.Errorf("%s %s: %w", id, host, resolveErr))
 			continue
 		}
 		stream.Source = id
@@ -280,97 +236,67 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 	return nil, fmt.Errorf("no playable AniNeko streams for episode %d: %w", episode.Number, errors.Join(failures...))
 }
 
-func (c *Client) loadEmbedPage(ctx context.Context, slug string, number int) (embedPage, error) {
-	html, err := c.fetchString(ctx, c.watchURL(slug, number), c.base+"/")
-	if err != nil {
-		return embedPage{}, err
-	}
-	return embedPage{URL: c.watchURL(slug, number), HTML: html}, nil
+type embedTarget struct {
+	url         string
+	referer     string
+	episode     int
+	translation string
+	quality     string
 }
 
-func (c *Client) resolveEmbed(ctx context.Context, embedURL, quality string) (Stream, error) {
+func (c *Client) resolveEmbed(ctx context.Context, host string, target embedTarget) (Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return Stream{}, err
 	}
-	embedURL = c.absoluteURL(embedURL)
-	switch resolveEmbedHost(embedURL) {
-	case "bibiemb":
-		return c.resolveBibiemb(ctx, embedURL, quality)
-	case "vibeplayer":
-		return c.resolveVibeplayer(ctx, embedURL)
+	switch host {
+	case "megaplay":
+		return c.resolveMegaPlay(ctx, target)
+	case "embedz":
+		return c.resolveEmbedz(ctx, target)
 	default:
-		return Stream{}, fmt.Errorf("unsupported AniNeko embed host %q", embedURL)
+		return Stream{}, errors.New("unsupported AniNeko embed host")
 	}
 }
 
-func (c *Client) fetchString(ctx context.Context, endpoint, referer string) (string, error) {
-	body, err := c.fetchBytes(ctx, endpoint, referer)
-	return string(body), err
-}
-
-func (c *Client) fetchBytes(ctx context.Context, endpoint, referer string) ([]byte, error) {
-	return c.requestBody(ctx, http.MethodGet, endpoint, referer, nil)
-}
-
-// fetchJSON is used only for JSON endpoints. Pages and playlists use the same
-// request path but are decoded as raw bytes by fetchBytes.
-func (c *Client) fetchJSON(ctx context.Context, method, endpoint, referer string, payload any, out any) error {
-	body, err := c.requestBody(ctx, method, endpoint, referer, payload)
-	if err != nil {
-		return err
-	}
-	if out == nil {
-		return nil
-	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("decode response: %w: %s", err, compactBody(body))
-	}
-	return nil
-}
-
-func (c *Client) requestBody(ctx context.Context, method, endpoint, referer string, payload any) ([]byte, error) {
+// fetch returns a bounded 2xx response body and the final URL after redirects,
+// which relative player resources must be resolved against.
+func (c *Client) fetch(ctx context.Context, endpoint string, headers map[string]string) ([]byte, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	var reader io.Reader
-	if payload != nil {
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	setHeaders(request, referer)
-	if payload != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
+	setHeaders(request, headers)
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("HTTP status %s: %s", response.Status, compactBody(body))
+		return nil, "", fmt.Errorf("HTTP status %s: %s", response.Status, compactBody(body))
 	}
-	return body, nil
+	if len(body) > maxBody {
+		return nil, "", errors.New("AniNeko response exceeds size limit")
+	}
+	return body, response.Request.URL.String(), nil
 }
 
-func setHeaders(request *http.Request, referer string) {
+func setHeaders(request *http.Request, headers map[string]string) {
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "text/html,application/json;q=0.9,*/*;q=0.8")
-	if referer != "" {
-		request.Header.Set("Referer", referer)
+	for key, value := range headers {
+		if value != "" {
+			request.Header.Set(key, value)
+		}
 	}
 }
 
@@ -387,31 +313,6 @@ func (c *Client) watchURL(slug string, number int) string {
 		return fmt.Sprintf("%s/watch/%s/ep-%d", c.base, url.PathEscape(slug), number)
 	}
 	return fmt.Sprintf("%s/watch/%s", c.base, url.PathEscape(slug))
-}
-
-func (c *Client) absoluteURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		return raw
-	}
-	if strings.HasPrefix(raw, "//") {
-		return "https:" + raw
-	}
-	if !strings.HasPrefix(raw, "/") {
-		raw = "/" + raw
-	}
-	return c.base + raw
-}
-
-func slugFromWatchURL(raw string) string {
-	match := watchPathRE.FindStringSubmatch(raw)
-	if len(match) < 2 {
-		return ""
-	}
-	return strings.TrimSpace(match[1])
 }
 
 func uniqueTitles(aliases []string) []string {

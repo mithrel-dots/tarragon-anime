@@ -50,7 +50,7 @@ Live checks on **2026-09-29**, from the test machine's network:
 | AllAnime | Frieren and Steins;Gate media verified; Slime season 4 and Kaiju No. 8 season 2 decoded through mpv. Fresh-profile clearance worked; Cowboy Bebop episode 1 returned no media after source retries. |
 | AnimeFlix | Metadata worked; tested MyStream hosts returned HTTP 522/523. |
 | AnimePahe | Requests remained blocked by an upstream Cloudflare challenge. |
-| AniNeko | Origin returned a database connection error instead of its catalogue. |
+| AniNeko | **2026-11-20:** `anineko.to` is offline (Cloudflare 522). The provider now uses `anineko.cc`, a separately registered AniNeko site with its own smaller catalogue (about 180 titles). One Piece and Slime season 4 sub/dub episode 1 (MegaPlay), plus Slime season 4 episode 24 (Embedz hard-subbed MP4), passed full-episode probes and decoded a frame through mpv. |
 
 These are point-in-time checks. Live tests intentionally fail when an upstream
 is down, challenged, rate-limited, or returns unplayable media.

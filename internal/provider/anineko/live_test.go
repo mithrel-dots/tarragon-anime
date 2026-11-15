@@ -36,34 +36,52 @@ func TestLiveMatchAndEpisodes(t *testing.T) {
 	t.Logf("episodes=%d first=%+v last=%+v", len(episodes), episodes[0], episodes[len(episodes)-1])
 }
 
+// The first episodes use MegaPlay (soft subtitles, sub and dub). The newest
+// subbed episode currently uses Embedz's hard-subbed MP4 instead.
 func TestLiveStreams(t *testing.T) {
 	client := NewClient(&http.Client{Timeout: 20 * time.Second})
 	defer client.Close()
-	for _, title := range []struct {
-		id   int
-		name string
+	const onePiece, slime = "One Piece", "That Time I Got Reincarnated as a Slime Season 4"
+	for _, test := range []struct {
+		id     int
+		title  string
+		mode   string
+		latest bool
 	}{
-		{21, "One Piece"},
-		{154587, "Frieren: Beyond Journey's End"},
+		{21, onePiece, "sub", false},
+		{21, onePiece, "dub", false},
+		{182205, slime, "sub", false},
+		{182205, slime, "dub", false},
+		{182205, slime, "sub", true},
 	} {
-		for _, mode := range []string{"sub", "dub"} {
-			t.Run(title.name+"/"+mode, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-				defer cancel()
-				show, err := client.Match(ctx, title.id, []string{title.name}, mode)
-				if err != nil {
-					t.Fatal(err)
-				}
-				episodes, err := client.Episodes(ctx, show, mode)
-				if err != nil || len(episodes) == 0 {
-					t.Fatalf("episodes=%d error=%v", len(episodes), err)
-				}
-				streams, err := client.Streams(ctx, episodes[0], mode, "worst")
-				if err != nil || len(streams) == 0 {
-					t.Fatalf("streams=%d error=%v", len(streams), err)
-				}
-				providertest.CheckMedia(t, ctx, streams[0])
-			})
+		name := test.title + "/" + test.mode
+		if test.latest {
+			name += "/latest"
 		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			show, err := client.Match(ctx, test.id, []string{test.title}, test.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			episodes, err := client.Episodes(ctx, show, test.mode)
+			if err != nil || len(episodes) == 0 {
+				t.Fatalf("episodes=%d error=%v", len(episodes), err)
+			}
+			episode := episodes[0]
+			if test.latest {
+				episode = episodes[len(episodes)-1]
+			}
+			streams, err := client.Streams(ctx, episode, test.mode, "worst")
+			if err != nil || len(streams) == 0 {
+				t.Fatalf("streams=%d error=%v", len(streams), err)
+			}
+			if test.mode == "sub" && !test.latest && streams[0].Subtitle == "" {
+				t.Fatal("MegaPlay sub stream has no subtitle track")
+			}
+			t.Logf("episode=%d source=%s subtitle=%t", episode.Number, streams[0].Source, streams[0].Subtitle != "")
+			providertest.CheckMedia(t, ctx, streams[0])
+		})
 	}
 }

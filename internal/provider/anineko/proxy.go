@@ -1,257 +1,162 @@
 package anineko
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
-var pngIENDMarker = []byte{0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82}
+const maxProxyEntries = 32
 
-type vibeSegment struct {
-	duration float64
-	url      string
+type proxyEntry struct {
+	playlist  string
+	resources map[string]string
+	headers   map[string]string
 }
 
-type vibeSession struct {
-	masterURL string
-	referer   string
-	variants  map[string]string
-	segments  map[string][]vibeSegment
+type mediaProxy struct {
+	client  *http.Client
+	server  *http.Server
+	baseURL string
+	mu      sync.RWMutex
+	entries map[string]proxyEntry
+	order   []string
 }
 
-type vibeProxy struct {
-	client   *http.Client
-	baseURL  string
-	server   *http.Server
-	listener net.Listener
-
-	mu       sync.Mutex
-	sessions map[string]*vibeSession
-}
-
-func (c *Client) vibeProxy(ctx context.Context) (*vibeProxy, error) {
+// Publication belongs to the client, not to the lookup context. Cancelling
+// losing provider lookups must not stop the selected stream's local server.
+func (c *Client) publish(ctx context.Context, playlist string, resources, headers map[string]string) (string, error) {
 	c.proxyMu.Lock()
 	defer c.proxyMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return "", err
 	}
-	if c.proxy != nil {
-		return c.proxy, nil
+	if c.closed {
+		return "", errors.New("AniNeko client is closed")
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("start AniNeko stream proxy: %w", err)
+	if c.proxy == nil {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", fmt.Errorf("start AniNeko stream proxy: %w", err)
+		}
+		client := *c.http
+		client.Jar = nil // Playback never needs catalogue or player cookies.
+		proxy := &mediaProxy{client: &client, baseURL: "http://" + listener.Addr().String(), entries: make(map[string]proxyEntry)}
+		proxy.server = &http.Server{Handler: http.HandlerFunc(proxy.handle), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second}
+		c.proxy = proxy
+		go func() { _ = proxy.server.Serve(listener) }()
 	}
-	proxy := &vibeProxy{
-		client:   c.http,
-		baseURL:  "http://" + listener.Addr().String(),
-		listener: listener,
-		sessions: map[string]*vibeSession{},
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
 	}
-	proxy.server = &http.Server{Handler: http.HandlerFunc(proxy.handle)}
-	go func() { _ = proxy.server.Serve(listener) }()
-	c.proxy = proxy
-	return proxy, nil
-}
-
-func (p *vibeProxy) close() {
-	if p.server != nil {
-		_ = p.server.Close()
-	}
-	if p.listener != nil {
-		_ = p.listener.Close()
-	}
-}
-
-// The lookup context gates registration; playback uses each HTTP request's
-// context instead, so selecting a winner can safely cancel the lookup.
-func (p *vibeProxy) register(ctx context.Context, masterURL, referer string) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	token := hex.EncodeToString(random[:])
+	proxy := c.proxy
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	var rawID [8]byte
-	if _, err := rand.Read(rawID[:]); err != nil {
-		return "", err
+	proxy.entries[token] = proxyEntry{playlist, maps.Clone(resources), maps.Clone(headers)}
+	proxy.order = append(proxy.order, token)
+	for len(proxy.order) > maxProxyEntries {
+		delete(proxy.entries, proxy.order[0])
+		proxy.order = proxy.order[1:]
 	}
-	id := hex.EncodeToString(rawID[:])
-	p.sessions[id] = &vibeSession{
-		masterURL: masterURL,
-		referer:   referer,
-		variants:  map[string]string{},
-		segments:  map[string][]vibeSegment{},
-	}
-	return p.baseURL + "/stream/" + id + "/master.m3u8", nil
+	return proxy.baseURL + "/" + token + "/stream.m3u8", nil
 }
 
-func (p *vibeProxy) handle(w http.ResponseWriter, request *http.Request) {
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(request.URL.Path, "/stream/"), "/"), "/")
-	if len(parts) < 2 {
-		http.NotFound(w, request)
-		return
-	}
-	p.mu.Lock()
-	session := p.sessions[parts[0]]
-	p.mu.Unlock()
-	if session == nil {
-		http.NotFound(w, request)
-		return
-	}
-	switch {
-	case len(parts) == 2 && parts[1] == "master.m3u8":
-		p.serveMaster(w, request.Context(), parts[0], session)
-	case len(parts) == 2 && strings.HasSuffix(parts[1], ".m3u8"):
-		p.serveVariant(w, request.Context(), parts[0], parts[1], session)
-	case len(parts) == 4 && parts[1] == "seg":
-		p.serveSegment(w, request.Context(), parts[2], parts[3], session)
-	default:
-		http.NotFound(w, request)
+// Close releases the local media proxy. A closed client publishes no streams.
+func (c *Client) Close() {
+	c.proxyMu.Lock()
+	c.closed = true
+	proxy := c.proxy
+	c.proxy = nil
+	c.proxyMu.Unlock()
+	if proxy != nil {
+		_ = proxy.server.Close()
 	}
 }
 
-func (p *vibeProxy) serveMaster(w http.ResponseWriter, ctx context.Context, sessionID string, session *vibeSession) {
-	body, err := p.fetch(ctx, session.masterURL, session.referer)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+func (p *mediaProxy) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	variantIndex := 0
-	rewritten := rewritePlaylistLines(string(body), func(line string) string {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			return line
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	p.mu.RLock()
+	entry, ok := p.entries[parts[0]]
+	p.mu.RUnlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if parts[1] == "stream.m3u8" {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, entry.playlist)
 		}
-		variantName := fmt.Sprintf("variant-%d.m3u8", variantIndex)
-		variantIndex++
-		p.mu.Lock()
-		session.variants[variantName] = resolvePlaylistURL(session.masterURL, line)
-		p.mu.Unlock()
-		return p.baseURL + "/stream/" + sessionID + "/" + variantName
-	})
-	writePlaylist(w, rewritten)
-}
-
-func (p *vibeProxy) serveVariant(w http.ResponseWriter, ctx context.Context, sessionID, variantName string, session *vibeSession) {
-	p.mu.Lock()
-	variantURL := session.variants[variantName]
-	p.mu.Unlock()
-	if variantURL == "" {
-		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	body, err := p.fetch(ctx, variantURL, session.referer)
+	endpoint := entry.resources[parts[1]]
+	if endpoint == "" {
+		http.NotFound(w, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, r.Method, endpoint, nil)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "invalid media request", http.StatusBadGateway)
 		return
 	}
-	segments := make([]vibeSegment, 0)
-	var duration float64
-	segmentIndex := 0
-	rewritten := rewritePlaylistLines(string(body), func(line string) string {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#EXTINF:") {
-			duration = parseExtInfDuration(line)
-			return line
+	for _, key := range []string{"Referer", "Origin", "User-Agent"} {
+		if value := entry.headers[key]; value != "" {
+			request.Header.Set(key, value)
 		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			return line
-		}
-		segments = append(segments, vibeSegment{
-			duration: duration,
-			url:      resolvePlaylistURL(variantURL, line),
-		})
-		current := segmentIndex
-		segmentIndex++
-		return fmt.Sprintf("%s/stream/%s/seg/%s/%d", p.baseURL, sessionID, variantName, current)
-	})
-
-	p.mu.Lock()
-	session.segments[variantName] = segments
-	p.mu.Unlock()
-	writePlaylist(w, rewritten)
-}
-
-func (p *vibeProxy) serveSegment(w http.ResponseWriter, ctx context.Context, variantName, indexText string, session *vibeSession) {
-	index, err := strconv.Atoi(indexText)
-	if err != nil || index < 0 {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
 	}
-	p.mu.Lock()
-	segments := session.segments[variantName]
-	p.mu.Unlock()
-	if index >= len(segments) {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
+	if value := r.Header.Get("Range"); value != "" {
+		request.Header.Set("Range", value)
 	}
-	body, err := p.fetch(ctx, segments[index].url, session.referer)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	body = stripPNGWrapper(body)
-	w.Header().Set("Content-Type", "video/mp2t")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	_, _ = w.Write(body)
-}
-
-func (p *vibeProxy) fetch(ctx context.Context, endpoint, referer string) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	setHeaders(request, referer)
 	response, err := p.client.Do(request)
 	if err != nil {
-		return nil, err
+		http.Error(w, "media upstream unavailable", http.StatusBadGateway)
+		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 32<<10))
-		return nil, fmt.Errorf("HTTP status %s: %s", response.Status, compactBody(body))
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		http.Error(w, fmt.Sprintf("media upstream status %d", response.StatusCode), http.StatusBadGateway)
+		return
 	}
-	return io.ReadAll(io.LimitReader(response.Body, maxBody))
-}
-
-func rewritePlaylistLines(playlist string, mapLine func(string) string) string {
-	lines := strings.Split(strings.ReplaceAll(playlist, "\r\n", "\n"), "\n")
-	for index, line := range lines {
-		lines[index] = mapLine(line)
+	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
+		if value := response.Header.Get(key); value != "" {
+			w.Header().Set(key, value)
+		}
 	}
-	return strings.Join(lines, "\n")
-}
-
-func parseExtInfDuration(line string) float64 {
-	line = strings.TrimPrefix(strings.TrimSpace(line), "#EXTINF:")
-	if comma := strings.Index(line, ","); comma >= 0 {
-		line = line[:comma]
+	contentType := "video/mp2t"
+	if strings.HasSuffix(parts[1], ".key") {
+		contentType = "application/octet-stream"
+	} else if strings.HasSuffix(parts[1], ".mp4") || strings.HasSuffix(parts[1], ".m4s") {
+		contentType = "video/mp4"
 	}
-	value, err := strconv.ParseFloat(strings.TrimSpace(line), 64)
-	if err != nil {
-		return 0
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(response.StatusCode)
+	if r.Method == http.MethodGet {
+		_, _ = io.Copy(w, response.Body)
 	}
-	return value
-}
-
-func stripPNGWrapper(body []byte) []byte {
-	index := bytes.Index(body, pngIENDMarker)
-	if index < 0 {
-		return body
-	}
-	return body[index+len(pngIENDMarker):]
-}
-
-func writePlaylist(w http.ResponseWriter, body string) {
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	_, _ = io.WriteString(w, body)
 }

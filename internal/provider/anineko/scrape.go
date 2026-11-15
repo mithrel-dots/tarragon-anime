@@ -1,57 +1,203 @@
 package anineko
 
 import (
+	"encoding/base64"
 	"html"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 var (
-	dataVideoRE      = regexp.MustCompile(`(?i)data-video\s*=\s*["']([^"']+)["']`)
-	dataLanguageRE   = regexp.MustCompile(`(?i)data-id\s*=\s*["'](hsub|sub|dub)["']`)
-	subtitleRE       = regexp.MustCompile(`(?i)[?&](?:sub|caption_1|c1_file)=([^&"']+)`)
-	embedSubtitleRE  = regexp.MustCompile(`(?i)const\s+subtitle\s*=\s*["']([^"']+)["']`)
-	embedTrackFileRE = regexp.MustCompile(`(?i)file\s*:\s*["']([^"']+\.(?:vtt|ass|srt))["']`)
+	startTagRE      = regexp.MustCompile(`(?is)<([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+	attributeRE     = regexp.MustCompile(`(?s)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
+	searchRowRE     = regexp.MustCompile(`(?is)(<a\b(?:[^>"']|"[^"]*"|'[^']*')*>)(.*?)</a>`)
+	searchTitleRE   = regexp.MustCompile(`(?is)(<div\b(?:[^>"']|"[^"]*"|'[^']*')*>)([^<]*)</div>`)
+	watchPathRE     = regexp.MustCompile(`/watch/([^/?#"'\s]+)`)
+	episodePathRE   = regexp.MustCompile(`/watch/([^/?#"'\s]+)/ep-(\d+)(?:[/?#]|$)`)
+	episodeNumberRE = regexp.MustCompile(`(?i)\sdata-episode-number\s*=\s*["'](\d+)["']`)
 )
 
-// extractLangEmbedURLs retains the order in the page because it is also the
-// site's server preference order. Duplicate embeds are removed per language.
-func extractLangEmbedURLs(page string) map[string][]string {
-	groups := map[string][]string{"hsub": {}, "sub": {}, "dub": {}}
-	markers := dataLanguageRE.FindAllStringSubmatchIndex(page, -1)
-	for index, marker := range markers {
-		if len(marker) < 4 {
+type searchResult struct {
+	Title    string
+	Japanese []string
+	URL      string
+}
+
+func (r searchResult) matches(query string) bool {
+	want := normalizeTitle(query)
+	if want == "" {
+		return false
+	}
+	for _, title := range append([]string{r.Title}, r.Japanese...) {
+		if normalizeTitle(title) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// parseAttributes reads one start tag. Names are lowercased and values are
+// HTML-unescaped; the first occurrence of a repeated attribute wins.
+func parseAttributes(tag string) map[string]string {
+	if end := strings.IndexAny(tag, " \t\r\n"); end >= 0 {
+		tag = tag[end:]
+	} else {
+		return map[string]string{}
+	}
+	attributes := map[string]string{}
+	for _, match := range attributeRE.FindAllStringSubmatch(strings.TrimSuffix(tag, ">"), -1) {
+		name := strings.ToLower(match[1])
+		if _, ok := attributes[name]; ok {
 			continue
 		}
-		language := strings.ToLower(page[marker[2]:marker[3]])
-		start := marker[1]
-		end := len(page)
-		if index+1 < len(markers) {
-			end = markers[index+1][0]
+		attributes[name] = html.UnescapeString(match[2] + match[3] + match[4])
+	}
+	return attributes
+}
+
+func hasClass(attributes map[string]string, class string) bool {
+	for _, value := range strings.Fields(attributes["class"]) {
+		if value == class {
+			return true
 		}
-		seen := map[string]bool{}
-		for _, match := range dataVideoRE.FindAllStringSubmatch(page[start:end], -1) {
-			if len(match) < 2 {
+	}
+	return false
+}
+
+// parseSearchResults reads the rendered suggestion rows. Each row links to the
+// show's latest episode and carries its English and Japanese titles.
+func parseSearchResults(page string) []searchResult {
+	var results []searchResult
+	for _, row := range searchRowRE.FindAllStringSubmatch(page, -1) {
+		attributes := parseAttributes(row[1])
+		if !hasClass(attributes, "ak-search-row") || slugFromWatchURL(attributes["href"]) == "" {
+			continue
+		}
+		for _, title := range searchTitleRE.FindAllStringSubmatch(row[2], -1) {
+			titleAttributes := parseAttributes(title[1])
+			if !hasClass(titleAttributes, "ak-search-title") {
 				continue
 			}
-			embed := strings.TrimSpace(html.UnescapeString(match[1]))
-			if embed != "" && !seen[embed] {
-				seen[embed] = true
-				groups[language] = append(groups[language], embed)
+			result := searchResult{
+				Title: strings.TrimSpace(html.UnescapeString(title[2])),
+				URL:   strings.TrimSpace(attributes["href"]),
 			}
+			for _, name := range []string{"data-jp", "data-jname"} {
+				if value := strings.TrimSpace(titleAttributes[name]); value != "" {
+					result.Japanese = append(result.Japanese, value)
+				}
+			}
+			if result.Title != "" {
+				results = append(results, result)
+			}
+			break
 		}
+	}
+	return results
+}
+
+// parseEpisodeNumbers reads explicit episode routes for this show only. Watch
+// pages also link to other shows' latest episodes. An availability flag of "0"
+// on any link for the episode removes it for that translation.
+func parseEpisodeNumbers(page, slug, translation string) []int {
+	seen := map[int]bool{}
+	unavailable := map[int]bool{}
+	for _, tag := range startTagRE.FindAllStringSubmatch(page, -1) {
+		if !strings.EqualFold(tag[1], "a") {
+			continue
+		}
+		attributes := parseAttributes(tag[0])
+		match := episodePathRE.FindStringSubmatch(attributes["href"])
+		if match == nil || unescapeSlug(match[1]) != slug {
+			continue
+		}
+		number, err := strconv.Atoi(match[2])
+		if err != nil || number <= 0 {
+			continue
+		}
+		seen[number] = true
+		if strings.TrimSpace(attributes["data-"+translation]) == "0" {
+			unavailable[number] = true
+		}
+	}
+	numbers := make([]int, 0, len(seen))
+	for number := range seen {
+		if !unavailable[number] {
+			numbers = append(numbers, number)
+		}
+	}
+	return numbers
+}
+
+func pageEpisodeNumber(page string) (int, bool) {
+	match := episodeNumberRE.FindStringSubmatch(page)
+	if match == nil {
+		return 0, false
+	}
+	number, err := strconv.Atoi(match[1])
+	return number, err == nil && number > 0
+}
+
+// extractServerGroups retains the order in the page because it is also the
+// site's server preference order. Only server items inside a sub or dub group
+// are used; duplicate embeds are removed per language.
+func extractServerGroups(page string) map[string][]string {
+	groups := map[string][]string{"sub": {}, "dub": {}}
+	seen := map[string]bool{}
+	current := ""
+	for _, tag := range startTagRE.FindAllString(page, -1) {
+		lower := strings.ToLower(tag)
+		if !strings.Contains(lower, "data-type") && !strings.Contains(lower, "data-link-id") {
+			continue
+		}
+		attributes := parseAttributes(tag)
+		if kind, ok := attributes["data-type"]; ok {
+			kind = strings.ToLower(strings.TrimSpace(kind))
+			current = ""
+			if _, known := groups[kind]; known && hasClass(attributes, "type") {
+				current = kind
+			}
+			continue
+		}
+		if current == "" {
+			continue
+		}
+		embed := decodeServerLink(attributes["data-link-id"])
+		if embed == "" || seen[current+" "+embed] {
+			continue
+		}
+		seen[current+" "+embed] = true
+		groups[current] = append(groups[current], embed)
 	}
 	return groups
 }
 
-func embedURLsForMode(groups map[string][]string, translation string) []string {
-	if strings.EqualFold(strings.TrimSpace(translation), "dub") {
-		return append([]string(nil), groups["dub"]...)
+// decodeServerLink accepts the site's base64-encoded embed URL, or a plain one.
+func decodeServerLink(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	// Prefer soft subs because they can be turned off or styled in mpv. If a
-	// site only exposes hard subs, falling back keeps the provider useful.
-	return append(append([]string(nil), groups["sub"]...), groups["hsub"]...)
+	value := raw
+	if !strings.HasPrefix(raw, "//") && !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
+		value = ""
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			if decoded, err := encoding.DecodeString(raw); err == nil {
+				value = strings.TrimSpace(string(decoded))
+				break
+			}
+		}
+	}
+	if strings.HasPrefix(value, "//") {
+		value = "https:" + value
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" || parsed.User != nil {
+		return ""
+	}
+	return parsed.String()
 }
 
 func normalizeTranslation(value string) string {
@@ -62,62 +208,35 @@ func normalizeTranslation(value string) string {
 }
 
 func resolveEmbedHost(raw string) string {
-	host := strings.ToLower(hostFromURL(raw))
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
 	switch {
-	case strings.Contains(host, "bibiemb."):
-		return "bibiemb"
-	case strings.Contains(host, "vibeplayer."), strings.Contains(host, "vivibebe."):
-		return "vibeplayer"
-	case strings.HasPrefix(host, "vibe") && strings.Contains(host, "be."):
-		return "vibeplayer"
+	case strings.Contains(host, "megaplay."):
+		return "megaplay"
+	case strings.Contains(host, "embedz."):
+		return "embedz"
 	default:
 		return ""
 	}
 }
 
-func hostFromURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return parsed.Host
-}
-
-func subtitleFromEmbedURL(embedURL string) string {
-	parsed, err := url.Parse(embedURL)
-	if err == nil {
-		for _, key := range []string{"sub", "caption_1", "c1_file"} {
-			if value := strings.TrimSpace(parsed.Query().Get(key)); value != "" {
-				return value
-			}
-		}
-	}
-	match := subtitleRE.FindStringSubmatch(embedURL)
+func slugFromWatchURL(raw string) string {
+	match := watchPathRE.FindStringSubmatch(raw)
 	if len(match) < 2 {
 		return ""
 	}
-	decoded, err := url.QueryUnescape(match[1])
+	return strings.TrimSpace(unescapeSlug(match[1]))
+}
+
+// unescapeSlug keeps ids readable and avoids double-escaping slugs such as
+// "magical%e2%98%85explorer" when watch URLs are rebuilt.
+func unescapeSlug(raw string) string {
+	value, err := url.PathUnescape(raw)
 	if err != nil {
-		return match[1]
+		return raw
 	}
-	return decoded
-}
-
-func subtitleFromEmbedHTML(page string) string {
-	if match := embedSubtitleRE.FindStringSubmatch(page); len(match) >= 2 {
-		if value := strings.TrimSpace(html.UnescapeString(match[1])); value != "" {
-			return value
-		}
-	}
-	if match := embedTrackFileRE.FindStringSubmatch(page); len(match) >= 2 {
-		return strings.TrimSpace(html.UnescapeString(match[1]))
-	}
-	return ""
-}
-
-func resolveSubtitle(embedURL, page string) string {
-	if value := subtitleFromEmbedURL(embedURL); value != "" {
-		return value
-	}
-	return subtitleFromEmbedHTML(page)
+	return value
 }
