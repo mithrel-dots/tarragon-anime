@@ -18,7 +18,7 @@ import (
 const maxProxyEntries = 32
 
 type proxyEntry struct {
-	playlist  string
+	playlists map[string]string // Local name to body; stream.m3u8 is the entry point.
 	resources map[string]string
 	headers   map[string]string
 }
@@ -34,7 +34,7 @@ type mediaProxy struct {
 
 // Publication belongs to the client, not to the lookup context. Cancelling
 // losing provider lookups must not stop the selected stream's local server.
-func (c *Client) publish(ctx context.Context, playlist string, resources, headers map[string]string) (string, error) {
+func (c *Client) publish(ctx context.Context, playlists, resources, headers map[string]string) (string, error) {
 	c.proxyMu.Lock()
 	defer c.proxyMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -66,7 +66,7 @@ func (c *Client) publish(ctx context.Context, playlist string, resources, header
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	p.entries[token] = proxyEntry{playlist, maps.Clone(resources), maps.Clone(headers)}
+	p.entries[token] = proxyEntry{maps.Clone(playlists), maps.Clone(resources), maps.Clone(headers)}
 	p.order = append(p.order, token)
 	for len(p.order) > maxProxyEntries {
 		delete(p.entries, p.order[0])
@@ -104,11 +104,11 @@ func (p *mediaProxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if parts[1] == "stream.m3u8" {
+	if playlist, ok := entry.playlists[parts[1]]; ok {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, entry.playlist)
+			_, _ = io.WriteString(w, playlist)
 		}
 		return
 	}

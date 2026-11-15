@@ -259,7 +259,7 @@ func TestNativeSourceCipherRefusesPageOverrides(t *testing.T) {
 
 func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
 	playlist := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nsegment.jpg\n#EXT-X-ENDLIST\n"
-	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, nil)
+	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, "", nil)
 	if err != nil || resources["0.key"] != "https://cdn.test/media/key.bin" || resources["1.mp4"] != "https://cdn.test/media/init.mp4" || resources["2.m4s"] != "https://cdn.test/media/segment.jpg" {
 		t.Fatalf("rewritten resources: %v, %v", resources, err)
 	}
@@ -273,12 +273,219 @@ func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
 		"#EXTM3U\n#EXTINF:5,\n/segment/encrypted\n#EXT-X-ENDLIST\n",
 		"#EXTM3U\n#EXTINF:5,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n",
 	} {
-		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, nil); err == nil {
+		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, "", nil); err == nil {
 			t.Fatalf("accepted invalid media: %q", invalid)
 		}
 	}
-	if _, err := selectPlaylist("https://cdn.test/master.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"", "best"); err == nil {
+	if _, err := selectPlaylist("https://cdn.test/master.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",URI=\"audio.m3u8\"", "best", "sub"); err == nil {
 		t.Fatal("silently dropped a separate audio rendition")
+	}
+}
+
+// The shape MegaPlay serves for multi-audio releases such as Cowboy Bebop: one
+// master shared by the sub and dub players, with separate audio renditions.
+const multiAudioMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Japanese",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ja",CHANNELS="2",URI="audio/ja/index.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="en",CHANNELS="2",URI="audio/en/index.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="German",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="de",CHANNELS="2",URI="audio/de/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac",NAME="1080p"
+index-f1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac",NAME="720p"
+index-f2.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aac",NAME="480p"
+index-f3.m3u8
+`
+
+func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
+	var codec sourceCipher
+	copy(codec.key[:], "fixture-key")
+	copy(codec.iv[:], "0123456789abcdef")
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := r.URL.Path; {
+		case path == "/video/849/sub", path == "/video/849/dub":
+			fmt.Fprintf(w, `<iframe src=/stream/s-2/849/%s></iframe>`, path[len(path)-3:])
+		case path == "/stream/s-2/849/sub", path == "/stream/s-2/849/dub":
+			id := map[string]string{"sub": "41019", "dub": "41006"}[path[len(path)-3:]]
+			fmt.Fprintf(w, "<script src=\"/lib/newclient.min.js?v=1\"></script><div class=\"fix-area\" id=\"megaplay-player\"\n data-id=\"%s\"\n data-realid=\"849\"></div>", id)
+		case path == "/lib/newclient.min.js":
+			fmt.Fprint(w, `"stream/getSources";"stream/getSourcesNew";"AES-CBC";
+				e.pick(["trustAesKey","TRUST_AES_KEY"],"fixture-key");e.pick(["trustAesIv","TRUST_AES_IV"],"0123456789abcdef");`)
+		case path == "/stream/getSourcesNew":
+			if id := r.URL.Query().Get("id"); id != "41019" && id != "41006" {
+				t.Errorf("wrong source id: %s", id)
+			}
+			file, _ := json.Marshal(map[string]string{"file": server.URL + "/anime/fixture/master.m3u8"})
+			subs := server.URL + "/subtitles/"
+			json.NewEncoder(w).Encode(map[string]any{
+				"enc": encryptFixture(t, &codec, string(file)),
+				"tracks": []map[string]any{
+					{"file": subs + "signs.vtt", "label": "English (English Signs & Songs 5.1 [Fixture])", "kind": "captions"},
+					{"file": subs + "stereo.vtt", "label": "English (English 2.0 [Fixture])", "kind": "captions"},
+					{"file": subs + "full.vtt", "label": "English (English 5.1 [Fixture])", "kind": "captions", "default": true},
+					{"file": subs + "dubtitles.vtt", "label": "English (English Dubtitles [Fixture])", "kind": "captions"},
+					{"file": subs + "german.vtt", "label": "German (German [Fixture])", "kind": "captions"},
+					{"file": server.URL + "/preview/thumbnails.vtt", "kind": "thumbnails"},
+				},
+				"server": 4,
+			})
+		case path == "/anime/fixture/master.m3u8":
+			fmt.Fprint(w, multiAudioMaster)
+		case path == "/anime/fixture/index-f1.m3u8", path == "/anime/fixture/index-f3.m3u8",
+			path == "/anime/fixture/audio/ja/index.m3u8", path == "/anime/fixture/audio/en/index.m3u8":
+			name := strings.NewReplacer("/anime/fixture/", "", "/index.m3u8", "", ".m3u8", "", "/", "-").Replace(path)
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\n%s/seg/%s-0.jpg\n#EXTINF:4.0,\n%s/seg/%s-1.html\n#EXT-X-ENDLIST\n", server.URL, name, server.URL, name)
+		case strings.HasPrefix(path, "/seg/"):
+			w.Header().Set("Content-Type", "image/jpeg")
+			io.WriteString(w, strings.TrimPrefix(path, "/seg/"))
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c := NewClientWithBaseURL(server.Client(), server.URL)
+	defer c.Close()
+	get := func(t *testing.T, raw string) string {
+		t.Helper()
+		resp, err := http.Get(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: %d", raw, resp.StatusCode)
+		}
+		return string(body)
+	}
+	ep := Episode{ShowID: "8270", Number: 1, Value: "video:849"}
+	for _, test := range []struct{ mode, quality, language, video, audio, subtitle string }{
+		{"sub", "best", "ja", "index-f1", "audio-ja", "/subtitles/full.vtt"},
+		{"dub", "worst", "en", "index-f3", "audio-en", ""},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			streams, err := c.Streams(t.Context(), ep, test.mode, test.quality)
+			if err != nil || len(streams) != 1 {
+				t.Fatalf("Streams: %v, %v", streams, err)
+			}
+			stream := streams[0]
+			if want := map[bool]string{true: server.URL + test.subtitle, false: ""}[test.subtitle != ""]; stream.Subtitle != want {
+				t.Fatalf("subtitle = %q, want %q", stream.Subtitle, want)
+			}
+			master := get(t, stream.URL)
+			want := fmt.Sprintf("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=%q,LANGUAGE=%q,DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n", test.language, test.language)
+			if !strings.HasPrefix(master, want) || strings.Contains(master, server.URL) || strings.Count(master, "#EXT-X-MEDIA:") != 1 || !strings.HasSuffix(master, ",AUDIO=\"audio\"\nvideo.m3u8\n") {
+				t.Fatalf("local master:\n%s", master)
+			}
+			video, audio := get(t, mustResolve(t, stream.URL, "video.m3u8")), get(t, mustResolve(t, stream.URL, "audio.m3u8"))
+			if !strings.Contains(video, "\n0.ts\n") || !strings.Contains(audio, "\na0.ts\n") || strings.Contains(video+audio, server.URL) {
+				t.Fatalf("media playlists weren't normalized:\n%s\n%s", video, audio)
+			}
+			for name, wanted := range map[string]string{"0.ts": test.video + "-0.jpg", "1.ts": test.video + "-1.html", "a0.ts": test.audio + "-0.jpg", "a1.ts": test.audio + "-1.html"} {
+				if got := get(t, mustResolve(t, stream.URL, name)); got != wanted {
+					t.Fatalf("%s served %q, want %q", name, got, wanted)
+				}
+			}
+		})
+	}
+}
+
+func mustResolve(t *testing.T, base, reference string) string {
+	t.Helper()
+	resolved, err := resourceURL(base, reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestSelectPlaylistAudioRenditions(t *testing.T) {
+	const base = "https://cdn.test/anime/master.m3u8"
+	media := func(lang, name, def, uri string) string {
+		return fmt.Sprintf("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=%q,DEFAULT=%s,LANGUAGE=%q,URI=%q\n", name, def, lang, uri)
+	}
+	const variant = "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aac\"\nvideo.m3u8\n"
+	for _, test := range []struct {
+		name, master, translation, audio string
+	}{
+		{"sub ignores dub default", media("en", "English", "YES", "en.m3u8") + media("ja", "Japanese", "NO", "ja.m3u8") + variant, "sub", "ja.m3u8"},
+		{"dub", media("ja", "Japanese", "YES", "ja.m3u8") + media("en", "English", "NO", "en.m3u8") + variant, "dub", "en.m3u8"},
+		{"donghua original audio", media("zh", "Chinese", "YES", "zh.m3u8") + media("en", "English", "NO", "en.m3u8") + variant, "sub", "zh.m3u8"},
+		{"Japanese before Chinese", media("zh", "Chinese", "YES", "zh.m3u8") + media("ja", "Japanese", "NO", "ja.m3u8") + variant, "sub", "ja.m3u8"},
+		{"ISO 639-2 and regions", media("jpn", "Track 1", "NO", "ja.m3u8") + media("eng-US", "Track 2", "NO", "en.m3u8") + variant, "dub", "en.m3u8"},
+		{"name without language", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Japanese 2.0\",URI=\"ja.m3u8\"\n" + variant, "sub", "ja.m3u8"},
+		{"prefers default duplicate", media("en", "English", "NO", "en-1.m3u8") + media("en", "English 5.1", "YES", "en-2.m3u8") + variant, "dub", "en-2.m3u8"},
+		{"first duplicate", media("ja", "Japanese", "NO", "ja-1.m3u8") + media("ja", "Japanese", "NO", "ja-2.m3u8") + variant, "sub", "ja-1.m3u8"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			selected, err := selectPlaylist(base, "#EXTM3U\n"+test.master, "best", test.translation)
+			if err != nil || selected.video != "https://cdn.test/anime/video.m3u8" || selected.audio != "https://cdn.test/anime/"+test.audio || selected.bandwidth != 800000 {
+				t.Fatalf("selected %+v, %v", selected, err)
+			}
+		})
+	}
+
+	groups := "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",LANGUAGE=\"ja\",URI=\"hi/ja.m3u8\"\n" +
+		"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"lo\",LANGUAGE=\"ja\",URI=\"lo/ja.m3u8\"\n" +
+		"#EXT-X-STREAM-INF:RESOLUTION=1920x1080,AUDIO=\"hi\"\n1080.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=640x360,AUDIO=\"lo\"\n360.m3u8\n"
+	if selected, err := selectPlaylist(base, "#EXTM3U\n"+groups, "worst", "sub"); err != nil || selected.audio != "https://cdn.test/anime/lo/ja.m3u8" || selected.video != "https://cdn.test/anime/360.m3u8" {
+		t.Fatalf("variant audio group: %+v, %v", selected, err)
+	}
+	if selected, err := selectPlaylist(base, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\nmuxed.m3u8\n", "best", "dub"); err != nil || selected.audio != "" || selected.video != "https://cdn.test/anime/muxed.m3u8" {
+		t.Fatalf("muxed rendition: %+v, %v", selected, err)
+	}
+
+	for _, test := range []struct{ name, master, translation string }{
+		{"sub without original audio", media("en", "English", "YES", "en.m3u8") + media("de", "German", "NO", "de.m3u8") + variant, "sub"},
+		{"dub without English audio", media("ja", "Japanese", "YES", "ja.m3u8") + variant, "dub"},
+		{"missing audio group", "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"aac\"\nvideo.m3u8\n", "sub"},
+		{"muxed audio rendition", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"ja\"\n" + variant, "sub"},
+		{"subtitle rendition", media("ja", "Japanese", "YES", "ja.m3u8") + "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n" + variant, "sub"},
+		{"subtitle group", media("ja", "Japanese", "YES", "ja.m3u8") + "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"aac\",SUBTITLES=\"subs\"\nvideo.m3u8\n", "sub"},
+		{"unterminated attribute", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"ja\",URI=\"ja.m3u8\n" + variant, "sub"},
+		{"duplicate attribute", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"en\",LANGUAGE=\"ja\",URI=\"ja.m3u8\"\n" + variant, "sub"},
+		{"unsafe audio URI", media("ja", "Japanese", "YES", "file:///etc/passwd") + variant, "sub"},
+		{"session key", "#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key\"\n" + media("ja", "Japanese", "YES", "ja.m3u8") + variant, "sub"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if selected, err := selectPlaylist(base, "#EXTM3U\n"+test.master, "best", test.translation); err == nil {
+				t.Fatalf("accepted unsupported master: %+v", selected)
+			}
+		})
+	}
+}
+
+func TestFullEnglishSubtitle(t *testing.T) {
+	track := func(file, label string, def bool) sourceTrack {
+		return sourceTrack{File: file, Label: label, Kind: "captions", Default: def}
+	}
+	for _, test := range []struct {
+		name   string
+		tracks []sourceTrack
+		want   string
+	}{
+		{"bare English", []sourceTrack{track("full.vtt", "English", false)}, "full.vtt"},
+		{"bare English beats titled default", []sourceTrack{track("titled.vtt", "English (Full [Group])", true), track("bare.vtt", "english", false)}, "bare.vtt"},
+		{"default full track", []sourceTrack{track("stereo.vtt", "English (English 2.0 [Group])", false), track("surround.vtt", "English (English 5.1 [Group])", true)}, "surround.vtt"},
+		{"first full track", []sourceTrack{track("signs.vtt", "English (Signs & Songs)", true), track("first.vtt", "English (English 5.1)", false), track("second.vtt", "English (English 2.0)", false)}, "first.vtt"},
+		{"partial tracks only", []sourceTrack{
+			track("signs.vtt", "English (English Signs & Songs 5.1 [Group])", true),
+			track("songs.vtt", "English (Songs)", false),
+			track("forced.vtt", "English (Forced)", false),
+			track("dub.vtt", "English (English Dubtitles [Group])", false),
+			track("german.vtt", "German (German [Group])", false),
+			track("other.vtt", "Englishish", false),
+			{File: "thumbs.vtt", Label: "English", Kind: "thumbnails"},
+			{Label: "English", Kind: "captions"},
+		}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := fullEnglishSubtitle(test.tracks)
+			if got != test.want || ok != (test.want != "") {
+				t.Fatalf("fullEnglishSubtitle() = %q, %t; want %q", got, ok, test.want)
+			}
+		})
 	}
 }
 
@@ -287,13 +494,14 @@ func TestProxyBoundsCancellationAndClose(t *testing.T) {
 	defer c.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.publish(ctx, "playlist", nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
+	playlists := map[string]string{"stream.m3u8": "playlist"}
+	if _, err := c.publish(ctx, playlists, nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
 		t.Fatalf("cancelled publication created a proxy: %v", err)
 	}
 	var first, last string
 	for i := 0; i <= maxProxyEntries; i++ {
 		var err error
-		last, err = c.publish(t.Context(), "playlist", nil, nil)
+		last, err = c.publish(t.Context(), playlists, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,7 +523,7 @@ func TestProxyBoundsCancellationAndClose(t *testing.T) {
 		}
 	}
 	c.Close()
-	if _, err := c.publish(t.Context(), "playlist", nil, nil); err == nil {
+	if _, err := c.publish(t.Context(), playlists, nil, nil); err == nil {
 		t.Fatal("closed client reopened the proxy")
 	}
 }

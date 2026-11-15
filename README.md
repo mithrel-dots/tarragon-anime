@@ -17,8 +17,9 @@ enabled = false
 ```
 
 AniPub resolves MegaPlay sources over HTTP using the AES parameters published
-in the player's current JavaScript. It selects the requested quality and, for
-subbed playback, the full English subtitle track. A bounded loopback proxy
+in the player's current JavaScript. It selects the requested quality, the
+audio track for the requested translation when a release has several, and,
+for subbed playback, the full English subtitle track. A bounded loopback proxy
 serves playlists and relays media with the correct filenames and MIME types:
 the upstream serves video segments with `.jpg`, `.html`, and similar extensions
 that current FFmpeg rejects. mpv needs no special FFmpeg options.
@@ -87,6 +88,20 @@ AnimePahe still fails its Cloudflare challenge from this network.
 AllAnime's Frieren (after retry) and Steins;Gate streams passed full-episode
 audio/video probes; Cowboy Bebop still returned no matching media after all
 source fallbacks. These failures remain visible in the opt-in live tests.
+
+**2026-11-20 update:** MegaPlay now serves some releases, including Cowboy
+Bebop, as one master for both sub and dub: video renditions with separate
+Japanese, English, and German audio renditions, plus several labelled English
+subtitle tracks such as `English (English 5.1 [Group])`. Like MegaPlay's own
+player, AniPub selects Japanese audio for sub (Chinese when there is no
+Japanese track) and English audio for dub, and refuses any other language. The
+loopback proxy serves a local master with only the selected video and audio
+renditions, so mpv plays them together. Subbed playback uses a bare `English`
+track if present, otherwise the default (or first) full English track; signs
+and songs, forced, and dub-script ("Dubtitles") tracks are never selected.
+Native sub/dub playback was verified again for Slime season 4, Frieren, and
+Cowboy Bebop, plus the Black Clover season 2 premiere (sub), with full-episode
+audio/video probes and decoded mpv frames.
 
 ## Checks
 

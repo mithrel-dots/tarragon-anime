@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -145,12 +146,8 @@ func (c *Client) nativeStreams(ctx context.Context, episode Episode, translation
 		return nil, err
 	}
 	var response struct {
-		Encrypted string `json:"enc"`
-		Tracks    []struct {
-			File  string `json:"file"`
-			Label string `json:"label"`
-			Kind  string `json:"kind"`
-		} `json:"tracks"`
+		Encrypted string        `json:"enc"`
+		Tracks    []sourceTrack `json:"tracks"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("decode MegaPlay source: %w", err)
@@ -175,24 +172,61 @@ func (c *Client) nativeStreams(ctx context.Context, episode Episode, translation
 		Headers: map[string]string{"Referer": origin.Scheme + "://" + origin.Host + "/", "User-Agent": userAgent},
 	}
 	if translation == "sub" {
-		for _, track := range response.Tracks {
-			if strings.EqualFold(track.Label, "English") && track.Kind == "captions" {
-				stream.Subtitle, err = resourceURL(embed, track.File)
-				if err != nil {
-					return nil, err
-				}
-				break
-			}
-		}
-		if stream.Subtitle == "" {
+		file, ok := fullEnglishSubtitle(response.Tracks)
+		if !ok {
 			return nil, errors.New("MegaPlay source has no full English subtitle track")
 		}
+		stream.Subtitle, err = resourceURL(embed, file)
+		if err != nil {
+			return nil, err
+		}
 	}
-	stream, err = c.prepareStream(ctx, stream, quality, codec)
+	stream, err = c.prepareStream(ctx, stream, quality, translation, codec)
 	if err != nil {
 		return nil, err
 	}
 	return []Stream{stream}, nil
+}
+
+type sourceTrack struct {
+	File    string `json:"file"`
+	Label   string `json:"label"`
+	Kind    string `json:"kind"`
+	Default bool   `json:"default"`
+}
+
+// partialSubtitleWords mark English tracks that only cover signs and songs, or
+// that follow the English dub's script instead of the original audio.
+var partialSubtitleWords = []string{"sign", "song", "forced", "karaoke", "lyric", "dub", "commentary"}
+
+// Releases with several subtitle tracks label them "Language (track title)",
+// such as "English (English 5.1 [Group])". A bare "English" label is preferred;
+// otherwise use the player's default full English track, then the first one.
+func fullEnglishSubtitle(tracks []sourceTrack) (string, bool) {
+	var full []sourceTrack
+	for _, track := range tracks {
+		label := strings.ToLower(strings.TrimSpace(track.Label))
+		if track.Kind != "captions" || strings.TrimSpace(track.File) == "" {
+			continue
+		}
+		if label == "english" {
+			return track.File, true
+		}
+		title, ok := strings.CutPrefix(label, "english (")
+		if !ok || !strings.HasSuffix(title, ")") {
+			continue
+		}
+		if !slices.ContainsFunc(partialSubtitleWords, func(word string) bool { return strings.Contains(title, word) }) {
+			full = append(full, track)
+		}
+	}
+	if len(full) == 0 {
+		return "", false
+	}
+	if index := slices.IndexFunc(full, func(track sourceTrack) bool { return track.Default }); index >= 0 {
+		return full[index].File, true
+	}
+	return full[0].File, true
 }
 
 func resourceURL(base, reference string) (string, error) {

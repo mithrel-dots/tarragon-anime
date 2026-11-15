@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func TestLiveBrowserStreams(t *testing.T) {
 			if err != nil || len(streams) == 0 {
 				t.Fatalf("streams=%d error=%v", len(streams), err)
 			}
-			stream, err := client.prepareStream(ctx, streams[0], "worst", nil)
+			stream, err := client.prepareStream(ctx, streams[0], "worst", mode, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,9 +120,34 @@ func TestLiveNativeStreams(t *testing.T) {
 					t.Fatalf("streams=%d error=%v", len(streams), err)
 				}
 				t.Logf("resolved via %s in %s", streams[0].Source, time.Since(start).Round(time.Millisecond))
+				checkTranslation(t, ctx, client, streams[0], mode)
 				providertest.CheckMedia(t, ctx, streams[0])
 			})
 		}
+	}
+}
+
+// Multi-audio releases share one master between sub and dub, so audio and
+// media checks alone can't tell the translations apart.
+func checkTranslation(t *testing.T, ctx context.Context, client *Client, stream Stream, mode string) {
+	t.Helper()
+	if mode == "sub" {
+		subtitle, _, err := client.resource(ctx, stream.Subtitle, stream.Headers)
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(subtitle)), "WEBVTT") || strings.Count(string(subtitle), "-->") < 100 {
+			t.Fatalf("English subtitle track is not a full WebVTT track: %v", err)
+		}
+	} else if stream.Subtitle != "" {
+		t.Fatal("dubbed stream carries a subtitle track")
+	}
+	master, _, err := client.resource(ctx, stream.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match := regexp.MustCompile(`LANGUAGE="([^"]+)"`).FindStringSubmatch(string(master)); match != nil {
+		if want := map[string]string{"sub": "ja", "dub": "en"}[mode]; match[1] != want {
+			t.Fatalf("%s stream selected %q audio, want %q", mode, match[1], want)
+		}
+		t.Logf("selected separate %s audio", match[1])
 	}
 }
 

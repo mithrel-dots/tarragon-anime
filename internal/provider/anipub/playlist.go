@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"sort"
@@ -12,93 +13,261 @@ import (
 )
 
 var (
-	resolutionRE = regexp.MustCompile(`(?:^|,)RESOLUTION=\d+x(\d+)`)
+	resolutionRE = regexp.MustCompile(`^\d+x(\d+)$`)
 	uriRE        = regexp.MustCompile(`\bURI="([^"]+)"`)
 )
 
 type rendition struct {
-	height int
-	url    string
+	height    int
+	bandwidth int
+	url       string
+	audio     string // GROUP-ID of the rendition's separate audio tracks.
 }
 
-// Select a muxed rendition, preserving the user's quality preference. Separate
-// audio renditions need a different master rewrite, rather than silently
-// dropping the audio by handing over a video-only playlist.
-func selectPlaylist(base, body, quality string) (string, error) {
+type audioRendition struct {
+	code, url string
+	isDefault bool
+}
+
+// playlistSelection names the media playlists to normalize. An empty video URL
+// means the fetched body is already a media playlist; an empty audio URL means
+// the selected video rendition carries its own audio.
+type playlistSelection struct {
+	video, audio, language string
+	bandwidth              int
+}
+
+// Select a rendition, preserving the user's quality preference. Releases with
+// several dubs list each language as a separate audio rendition; choose the
+// one for the requested translation, rather than silently dropping the audio
+// by handing over a video-only playlist.
+func selectPlaylist(base, body, quality, translation string) (playlistSelection, error) {
 	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") {
-		return "", errors.New("AniPub response is not an HLS playlist")
+		return playlistSelection{}, errors.New("AniPub response is not an HLS playlist")
 	}
+	unsupported := errors.New("AniPub playlist uses unsupported alternate tracks or session parameters")
 	var variants []rendition
-	var pending bool
-	var height int
+	audio := map[string][]audioRendition{}
+	var pending *rendition
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
-		case strings.HasPrefix(line, "#EXT-X-MEDIA:"), strings.HasPrefix(line, "#EXT-X-SESSION-KEY:"), strings.HasPrefix(line, "#EXT-X-DEFINE:"):
-			return "", errors.New("AniPub playlist uses unsupported alternate tracks or session parameters")
-		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
-			pending, height = true, 0
-			if match := resolutionRE.FindStringSubmatch(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:")); match != nil {
-				height, _ = strconv.Atoi(match[1])
+		case strings.HasPrefix(line, "#EXT-X-SESSION-KEY:"), strings.HasPrefix(line, "#EXT-X-DEFINE:"):
+			return playlistSelection{}, unsupported
+		case strings.HasPrefix(line, "#EXT-X-MEDIA:"):
+			attrs, err := parseAttributes(strings.TrimPrefix(line, "#EXT-X-MEDIA:"))
+			if err != nil {
+				return playlistSelection{}, err
 			}
-		case pending && line != "" && !strings.HasPrefix(line, "#"):
+			// Audio muxed into a video rendition can't be told apart from the
+			// selected track, so every audio rendition must be separate.
+			if attrs["TYPE"] != "AUDIO" || attrs["GROUP-ID"] == "" || attrs["URI"] == "" {
+				return playlistSelection{}, unsupported
+			}
+			track := audioRendition{code: audioCode(attrs["LANGUAGE"], attrs["NAME"]), isDefault: attrs["DEFAULT"] == "YES"}
+			if track.url, err = resourceURL(base, attrs["URI"]); err != nil {
+				return playlistSelection{}, err
+			}
+			audio[attrs["GROUP-ID"]] = append(audio[attrs["GROUP-ID"]], track)
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
+			attrs, err := parseAttributes(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
+			if err != nil {
+				return playlistSelection{}, err
+			}
+			if attrs["VIDEO"] != "" || attrs["SUBTITLES"] != "" {
+				return playlistSelection{}, unsupported
+			}
+			pending = &rendition{audio: attrs["AUDIO"]}
+			if match := resolutionRE.FindStringSubmatch(attrs["RESOLUTION"]); match != nil {
+				pending.height, _ = strconv.Atoi(match[1])
+			}
+			pending.bandwidth, _ = strconv.Atoi(attrs["BANDWIDTH"])
+		case pending != nil && line != "" && !strings.HasPrefix(line, "#"):
 			resolved, err := resourceURL(base, line)
 			if err != nil {
-				return "", err
+				return playlistSelection{}, err
 			}
-			variants = append(variants, rendition{height, resolved})
-			pending = false
+			pending.url = resolved
+			variants = append(variants, *pending)
+			pending = nil
 		}
 	}
-	if pending {
-		return "", errors.New("AniPub master has a missing rendition URL")
+	if pending != nil {
+		return playlistSelection{}, errors.New("AniPub master has a missing rendition URL")
 	}
 	if len(variants) == 0 {
-		return "", nil // Already a media playlist.
+		if len(audio) > 0 {
+			return playlistSelection{}, errors.New("AniPub master has audio tracks but no video rendition")
+		}
+		return playlistSelection{}, nil // Already a media playlist.
 	}
+	variant := chooseVariant(variants, quality)
+	selected := playlistSelection{video: variant.url, bandwidth: variant.bandwidth}
+	if variant.audio == "" {
+		return selected, nil
+	}
+	track, err := chooseAudio(audio[variant.audio], translation)
+	if err != nil {
+		return playlistSelection{}, err
+	}
+	selected.audio, selected.language = track.url, track.code
+	return selected, nil
+}
+
+func chooseVariant(variants []rendition, quality string) rendition {
 	sort.SliceStable(variants, func(i, j int) bool { return variants[i].height > variants[j].height })
 	quality = strings.ToLower(strings.TrimSpace(quality))
 	if quality == "worst" {
-		return variants[len(variants)-1].url, nil
+		return variants[len(variants)-1]
 	}
 	if wanted, err := strconv.Atoi(strings.TrimSuffix(quality, "p")); err == nil && wanted > 0 {
 		for _, variant := range variants {
 			if variant.height <= wanted {
-				return variant.url, nil
+				return variant
 			}
 		}
-		return variants[len(variants)-1].url, nil
+		return variants[len(variants)-1]
 	}
-	return variants[0].url, nil
+	return variants[0]
 }
 
-func (c *Client) prepareStream(ctx context.Context, stream Stream, quality string, codec *sourceCipher) (Stream, error) {
+// MegaPlay serves some releases through one master for both translations.
+// Follow its player: dub plays English audio; sub plays the original Japanese
+// audio, or Chinese audio when there is no Japanese track. Never fall back to
+// another language: subbed playback must not quietly play a dub.
+func chooseAudio(group []audioRendition, translation string) (audioRendition, error) {
+	if len(group) == 0 {
+		return audioRendition{}, errors.New("AniPub master references a missing audio group")
+	}
+	wanted := []string{"en"}
+	if translation != "dub" {
+		wanted = []string{"ja", "zh"}
+	}
+	for _, code := range wanted {
+		var match *audioRendition
+		for i, track := range group {
+			if track.code == code && (match == nil || (track.isDefault && !match.isDefault)) {
+				match = &group[i]
+			}
+		}
+		if match != nil {
+			return *match, nil
+		}
+	}
+	return audioRendition{}, fmt.Errorf("AniPub master has no %s audio track for %s playback", strings.Join(wanted, "/"), translation)
+}
+
+// audioCode mirrors the MegaPlay player's own language normalization.
+func audioCode(language, name string) string {
+	code := strings.ToLower(strings.TrimSpace(language))
+	if code == "" {
+		name = strings.ToLower(strings.TrimSpace(name))
+		switch {
+		case strings.HasPrefix(name, "japan"):
+			return "ja"
+		case strings.HasPrefix(name, "english"):
+			return "en"
+		case strings.HasPrefix(name, "chinese"):
+			return "zh"
+		}
+	}
+	code, _, _ = strings.Cut(code, "-")
+	code, _, _ = strings.Cut(code, "_")
+	switch code {
+	case "jpn", "jap":
+		return "ja"
+	case "eng":
+		return "en"
+	case "chi", "zho", "cmn":
+		return "zh"
+	}
+	return code
+}
+
+// parseAttributes reads an HLS attribute list. Quoted values, such as CODECS,
+// may contain commas.
+func parseAttributes(list string) (map[string]string, error) {
+	invalid := errors.New("invalid AniPub playlist attributes")
+	attrs := make(map[string]string)
+	for list != "" {
+		key, rest, ok := strings.Cut(list, "=")
+		key = strings.TrimSpace(key)
+		if _, duplicate := attrs[key]; !ok || key == "" || duplicate {
+			return nil, invalid
+		}
+		var value string
+		if quoted, ok := strings.CutPrefix(rest, `"`); ok {
+			end := strings.IndexByte(quoted, '"')
+			if end < 0 {
+				return nil, invalid
+			}
+			value, rest = quoted[:end], quoted[end+1:]
+			if rest != "" && rest[0] != ',' {
+				return nil, invalid
+			}
+		} else if end := strings.IndexByte(rest, ','); end >= 0 {
+			value, rest = rest[:end], rest[end:]
+		} else {
+			value, rest = rest, ""
+		}
+		attrs[key] = strings.TrimSpace(value)
+		list = strings.TrimPrefix(rest, ",")
+	}
+	return attrs, nil
+}
+
+// localMaster lets mpv play the selected video and audio renditions together.
+// It carries only the two local playlists, never upstream attributes.
+func (s playlistSelection) localMaster() string {
+	stream := "#EXT-X-STREAM-INF:AUDIO=\"audio\""
+	if s.bandwidth > 0 {
+		stream = fmt.Sprintf("#EXT-X-STREAM-INF:BANDWIDTH=%d,AUDIO=\"audio\"", s.bandwidth)
+	}
+	return "#EXTM3U\n" +
+		fmt.Sprintf("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=%q,LANGUAGE=%q,DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n", s.language, s.language) +
+		stream + "\nvideo.m3u8\n"
+}
+
+func (c *Client) prepareStream(ctx context.Context, stream Stream, quality, translation string, codec *sourceCipher) (Stream, error) {
 	body, base, err := c.resource(ctx, stream.URL, stream.Headers)
 	if err != nil {
 		return Stream{}, err
 	}
-	selected, err := selectPlaylist(base, string(body), quality)
+	selected, err := selectPlaylist(base, string(body), quality, translation)
 	if err != nil {
 		return Stream{}, err
 	}
-	if selected != "" {
-		body, base, err = c.resource(ctx, selected, stream.Headers)
+	if selected.video != "" {
+		body, base, err = c.resource(ctx, selected.video, stream.Headers)
 		if err != nil {
 			return Stream{}, err
 		}
 	}
-	playlist, resources, err := rewriteMediaPlaylist(base, string(body), codec)
+	playlist, resources, err := rewriteMediaPlaylist(base, string(body), "", codec)
 	if err != nil {
 		return Stream{}, err
 	}
-	stream.URL, err = c.publish(ctx, playlist, resources, stream.Headers)
+	playlists := map[string]string{"stream.m3u8": playlist}
+	if selected.audio != "" {
+		body, base, err = c.resource(ctx, selected.audio, stream.Headers)
+		if err != nil {
+			return Stream{}, err
+		}
+		audio, audioResources, err := rewriteMediaPlaylist(base, string(body), "a", codec)
+		if err != nil {
+			return Stream{}, err
+		}
+		maps.Copy(resources, audioResources)
+		playlists = map[string]string{"stream.m3u8": selected.localMaster(), "video.m3u8": playlist, "audio.m3u8": audio}
+	}
+	stream.URL, err = c.publish(ctx, playlists, resources, stream.Headers)
 	return stream, err
 }
 
 // Local segment names carry their actual media type. MegaPlay's CDN serves TS
 // bytes from .jpg/.html/.js URLs; FFmpeg rejects those extensions even though
 // Chromium accepts them. Only resources named by this VOD playlist are proxied.
-func rewriteMediaPlaylist(base, body string, codec *sourceCipher) (string, map[string]string, error) {
+func rewriteMediaPlaylist(base, body, prefix string, codec *sourceCipher) (string, map[string]string, error) {
 	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") || !strings.Contains(body, "#EXT-X-ENDLIST") {
 		return "", nil, errors.New("AniPub source is not a complete VOD playlist")
 	}
@@ -119,7 +288,7 @@ func rewriteMediaPlaylist(base, body string, codec *sourceCipher) (string, map[s
 				return "", err
 			}
 		}
-		name := fmt.Sprintf("%d.%s", len(resources), extension)
+		name := fmt.Sprintf("%s%d.%s", prefix, len(resources), extension)
 		resources[name] = resolved
 		return name, nil
 	}
