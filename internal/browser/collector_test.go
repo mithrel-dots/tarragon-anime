@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -69,6 +70,84 @@ func TestCollectorGivesUpAfterLoadWithoutMedia(t *testing.T) {
 	for _, want := range []string{"document=200", "requests=1", "accepted=0", "Document:1"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("observed() = %q, want it to report %q", summary, want)
+		}
+	}
+}
+
+// An origin that scores a session as suspicious can serve the page normally and
+// put an interactive check where the player would be. Nothing is left to click
+// and no media is coming, but calling that "no media" sends the user looking
+// for a broken player instead of a check they can pass.
+func TestCollectorReportsAnInteractiveCheckInsteadOfNoMedia(t *testing.T) {
+	const page = "https://example.test/watch"
+	const frame = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/av0/rch/x/0xSITEKEY/auto/fbE/new/normal?lang=auto"
+	c := newCollector(Request{PageURL: page, Accept: func(Candidate) bool { return false }})
+	add := func(id string, kind proto.NetworkResourceType, url string) {
+		c.request(&proto.NetworkRequestWillBeSent{RequestID: proto.NetworkRequestID(id), Type: kind,
+			Request: &proto.NetworkRequest{URL: url, Headers: proto.NetworkHeaders{"Cookie": gson.New("secret-cookie")}}})
+		c.response(&proto.NetworkResponseReceived{RequestID: proto.NetworkRequestID(id), Type: kind,
+			Response: &proto.NetworkResponse{Status: 200, URL: url, MIMEType: "text/html"}})
+	}
+	add("doc", proto.NetworkResourceTypeDocument, page)
+	// The loader script and an ordinary player frame are on every healthy page.
+	add("loader", proto.NetworkResourceTypeScript, "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit")
+	add("player", proto.NetworkResourceTypeDocument, "https://player.test/embed/1")
+	if err := c.noMediaError(); !errors.Is(err, ErrNoMedia) || errors.Is(err, ErrChallenged) {
+		t.Fatalf("noMediaError() = %v, want ErrNoMedia without a check on screen", err)
+	}
+	if c.challenged() {
+		t.Fatal("a 200 page with a check loader was reported as a challenge page")
+	}
+
+	add("check", proto.NetworkResourceTypeDocument, frame)
+	err := c.noMediaError()
+	if !errors.Is(err, ErrChallenged) || errors.Is(err, ErrNoMedia) {
+		t.Fatalf("noMediaError() = %v, want ErrChallenged", err)
+	}
+	if status, reason := Outcome(t.Context(), err); status != "unavailable" || reason != "clearance_required" {
+		t.Fatalf("Outcome() = %s/%s, want unavailable/clearance_required", status, reason)
+	}
+	for _, secret := range []string{"challenges.cloudflare.com", "0xSITEKEY", "player.test", "secret-cookie", "https://"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("noMediaError() leaked %q: %v", secret, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "document=200") || !strings.Contains(err.Error(), "Document:3") {
+		t.Fatalf("noMediaError() = %v, want the observation summary", err)
+	}
+
+	// A source switch happens only once the page got past any check, and the
+	// new source is judged on what it does itself.
+	c.loadedAt = time.Now().Add(-noMediaGrace - time.Second)
+	if !c.resetForSource("source-1") {
+		t.Fatal("exhausted source was not reset")
+	}
+	if err := c.noMediaError(); !errors.Is(err, ErrNoMedia) || errors.Is(err, ErrChallenged) {
+		t.Fatalf("noMediaError() after reset = %v, want ErrNoMedia", err)
+	}
+	add("late-check", proto.NetworkResourceTypeDocument, frame)
+	if err := c.noMediaError(); !errors.Is(err, ErrChallenged) {
+		t.Fatalf("noMediaError() = %v, want a check raised by the new source", err)
+	}
+}
+
+func TestChallengeFrameRecognition(t *testing.T) {
+	for _, test := range []struct {
+		kind proto.NetworkResourceType
+		url  string
+		want bool
+	}{
+		{proto.NetworkResourceTypeDocument, "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/x", true},
+		{proto.NetworkResourceTypeDocument, "https://CHALLENGES.cloudflare.com/cdn-cgi/challenge-platform/x", true},
+		{proto.NetworkResourceTypeScript, "https://challenges.cloudflare.com/turnstile/v0/api.js", false},
+		{proto.NetworkResourceTypeXHR, "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/fo/x", false},
+		{proto.NetworkResourceTypeDocument, "https://example.test/cdn-cgi/challenge-platform/h/b/turnstile/f/x", false},
+		{proto.NetworkResourceTypeDocument, "https://challenges.cloudflare.com.evil.test/turnstile", false},
+		{proto.NetworkResourceTypeDocument, "https://evil.test/?u=https://challenges.cloudflare.com/", false},
+		{proto.NetworkResourceTypeDocument, "::", false},
+	} {
+		if got := isChallengeFrame(string(test.kind), test.url); got != test.want {
+			t.Errorf("isChallengeFrame(%s, %q) = %t, want %t", test.kind, test.url, got, test.want)
 		}
 	}
 }

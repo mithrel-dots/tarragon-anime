@@ -103,6 +103,19 @@ Native sub/dub playback was verified again for Slime season 4, Frieren, and
 Cowboy Bebop, plus the Black Clover season 2 premiere (sub), with full-episode
 audio/video probes and decoded mpv frames.
 
+AllAnime's Frieren, Steins;Gate, and Cowboy Bebop episode 1 streams passed
+full-episode audio/video probes in four consecutive runs. All three now play
+through the site's own `Yt` source, which also fixes Cowboy Bebop. The one
+failure seen came after a Cloudflare re-check: mkissa's API answered the
+episode query with `NEED_CAPTCHA`, and the page showed its own interactive
+"Security Check" instead of a player. Captures now report that as a bot
+challenge (clearance required) rather than "no media request observed". The
+clearance earned in the visible window lapsed after about half an hour, after
+which every capture is challenged until a human ticks the check again. The site
+also remembers the last source clicked in the profile. If you pick a source
+marked with a warning in the clearance window, the next capture spends the
+12-second no-media grace on it before falling back.
+
 ## Checks
 
 Smoke-test all five providers and print a Markdown results table:

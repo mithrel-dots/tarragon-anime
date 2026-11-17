@@ -24,6 +24,11 @@
 // instructions. A check that needs more time returns ErrClearancePending while
 // the window remains open; complete it and retry playback.
 //
+// An origin can also serve the page normally and put the check in front of the
+// player, for example when its API refuses the session until a human ticks a
+// box. Such a page never requests media, so a capture that saw a challenge
+// frame and nothing playable reports ErrChallenged rather than ErrNoMedia.
+//
 // # Known limitations
 //
 //   - Resolution costs a real page load. Measured against mkissa.to: about
@@ -64,6 +69,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,8 +91,9 @@ var (
 	// ErrUnavailable reports that no usable Chromium build was found.
 	ErrUnavailable = errors.New("no Chromium binary found")
 	// ErrChallenged reports that the origin answered the page request with a
-	// bot check instead of the page. The clearance cookie lives in the
-	// persistent profile, so a human has to pass the check once.
+	// bot check instead of the page, or that the page put an interactive check
+	// in front of its player. The clearance cookie lives in the persistent
+	// profile, so a human has to pass the check once.
 	ErrChallenged = errors.New("origin served a bot challenge")
 	// ErrNoMedia reports that the page loaded but made no matching request.
 	ErrNoMedia = errors.New("no media request observed")
@@ -964,7 +971,11 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 				if err != nil {
 					return nil, errors.Join(ErrNoMedia, ErrClickFailed)
 				}
-				return nil, fmt.Errorf("%w: %s", ErrNoMedia, col.observed())
+				err = col.noMediaError()
+				if errors.Is(err, ErrChallenged) && e.logger != nil {
+					e.logger.Print("browser page is waiting on a bot check reason=clearance_required")
+				}
+				return nil, err
 			}
 		}
 	}
@@ -1432,6 +1443,53 @@ func (c *collector) challenged() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.docStatus == 403 && len(c.accepted) == 0
+}
+
+// challengeHosts serve the interactive bot checks a page can embed as a frame.
+// Their loader script is harmless and commonly present on every page; only a
+// frame document means a check is actually on screen.
+var challengeHosts = []string{"challenges.cloudflare.com"}
+
+func isChallengeFrame(kind, raw string) bool {
+	if kind != string(proto.NetworkResourceTypeDocument) {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	for _, host := range challengeHosts {
+		if strings.EqualFold(parsed.Host, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// awaitingCheck reports whether the current source loaded a challenge frame.
+// The top document is a normal 200 in that case, so it is the frame alone that
+// separates "waiting on a human" from "this source has no media".
+func (c *collector) awaitingCheck() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, chain := range c.pending {
+		for _, hop := range chain.hops {
+			if isChallengeFrame(hop.Kind, hop.URL) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// noMediaError explains a source that ended without media. It is only
+// consulted once every source and play button has been tried: a check that
+// passed on its own lets the player load and is handled like any other page.
+func (c *collector) noMediaError() error {
+	if c.awaitingCheck() {
+		return fmt.Errorf("%w: page is waiting on an interactive check instead of the player: %s", ErrChallenged, c.observed())
+	}
+	return fmt.Errorf("%w: %s", ErrNoMedia, c.observed())
 }
 
 // settled reports the accepted candidates once the settle window has passed

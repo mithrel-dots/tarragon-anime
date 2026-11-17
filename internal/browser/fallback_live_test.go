@@ -100,6 +100,118 @@ func TestLiveLocalSourceButtonSelection(t *testing.T) {
 	}
 }
 
+// A page that answers 200 but shows an interactive check where the player
+// should be must be reported as a challenge, while a check that clears itself,
+// or one that leaves source buttons to try, must not cost the capture its media.
+func TestLiveLocalInteractiveCheckCapture(t *testing.T) {
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<!doctype html><input type="checkbox"> Verify you are human`)
+	}))
+	t.Cleanup(check.Close)
+	// Not parallel: other top-level tests only run once this one has finished.
+	hosts := challengeHosts
+	challengeHosts = []string{strings.TrimPrefix(check.URL, "http://")}
+	t.Cleanup(func() { challengeHosts = hosts })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/episode.mp4":
+			const body = "local media fixture"
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(body)-1, len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			io.WriteString(w, body)
+		case "/watch/pending", "/watch/cleared", "/watch/sources":
+			mode := strings.TrimPrefix(r.URL.Path, "/watch/")
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!doctype html>
+<script src="%[1]s/loader.js"></script>
+<iframe title="Security check" src="%[1]s/frame"></iframe>
+<script>
+const mode = %[2]q;
+const media = () => fetch('/episode.mp4');
+if (mode === 'cleared') setTimeout(media, 500);
+if (mode === 'sources') {
+  const button = document.createElement('button');
+  button.className = 'source';
+  button.textContent = 'Ok';
+  button.addEventListener('click', event => { if (event.isTrusted) media(); });
+  document.body.append(button);
+}
+</script>`, check.URL, mode)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	eng := localFallbackEngine(t)
+	sessions := make(chan struct{}, defaultMaxSessions)
+	for _, test := range []struct {
+		name     string
+		wantErr  error
+		attempts int
+		log      string
+	}{
+		{name: "pending", wantErr: ErrChallenged, log: "browser page is waiting on a bot check reason=clearance_required\n"},
+		{name: "cleared"},
+		{name: "sources", attempts: 1, log: "browser source fallback attempt=1\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			sessions <- struct{}{}
+			defer func() { <-sessions }()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*noMediaGrace)
+			defer cancel()
+			var outcomes outcomeLog
+			ctx = traceCapture(ctx, &outcomes)
+			var logs bytes.Buffer
+			chrome := *eng
+			chrome.logger = log.New(&logs, "", 0)
+			start := time.Now()
+			found, err := chrome.capture(ctx, Request{
+				PageURL: server.URL + "/watch/" + test.name, FallbackSelector: "button.source", Settle: 100 * time.Millisecond,
+				Accept: func(c Candidate) bool { return c.URL == server.URL+"/episode.mp4" },
+				Ready:  func(c Candidate) bool { return c.MIME == "video/mp4" },
+			})
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("capture() = %v, want %v", err, test.wantErr)
+			}
+			if test.wantErr != nil {
+				if errors.Is(err, ErrNoMedia) || len(found) != 0 {
+					t.Fatalf("capture() = %#v, %v; want only the challenge", found, err)
+				}
+				for _, secret := range []string{server.URL, check.URL, "127.0.0.1"} {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("challenge error leaked %q: %v", secret, err)
+					}
+				}
+			} else if len(found) != 1 || found[0].URL != server.URL+"/episode.mp4" {
+				t.Fatalf("capture() = %#v, want the episode media", found)
+			}
+			wantOutcomes := map[string]string{}
+			for i := 0; i <= test.attempts; i++ {
+				source := "default"
+				if i > 0 {
+					source = fmt.Sprintf("source-%d", i)
+				}
+				wantOutcomes[source] = "unavailable"
+				if i == test.attempts {
+					status, _ := Outcome(ctx, err)
+					wantOutcomes[source] = status
+				}
+			}
+			assertSourceOutcomes(t, outcomes.String(), wantOutcomes)
+			if logs.String() != test.log {
+				t.Fatalf("logs = %q, want %q", logs.String(), test.log)
+			}
+			if limit := time.Duration(test.attempts+1)*noMediaGrace + 4*time.Second; time.Since(start) > limit {
+				t.Fatalf("capture did not stop boundedly: %s > %s", time.Since(start), limit)
+			}
+		})
+	}
+}
+
 func TestLiveLocalSourceFallbackCapture(t *testing.T) {
 	var mu sync.Mutex
 	clicks := map[string][]string{}
