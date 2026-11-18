@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -97,7 +98,7 @@ func TestLiveBrowserStreamsAcrossTitles(t *testing.T) {
 			}
 			probeHandoff(ctx, t, streams[0])
 			t.Logf("%s ep %d resolved in %s: %s", title.name, episodes[0].Number,
-				time.Since(start).Round(time.Millisecond), streams[0].URL)
+				time.Since(start).Round(time.Millisecond), unsigned(streams[0].URL))
 		})
 	}
 }
@@ -212,6 +213,15 @@ func TestLiveBrowserPrefetchReusesOneBrowser(t *testing.T) {
 	if cachedDuration > time.Second {
 		t.Fatalf("cached resolution took %s, want it served from memory", cachedDuration)
 	}
+}
+
+// unsigned drops the query, which carries the media CDN's signed token.
+func unsigned(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "<unparseable URL>"
+	}
+	return parsed.Scheme + "://" + parsed.Host + parsed.Path
 }
 
 func contextWithTimeout(t *testing.T, d time.Duration) (context.Context, context.CancelFunc) {
