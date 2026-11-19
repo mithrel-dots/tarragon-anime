@@ -236,3 +236,58 @@ func TestProviderRaceUsesMALForCatalogueMisses(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRaceUsesMALForUnusableCatalogues(t *testing.T) {
+	for _, test := range []struct {
+		name, reason string
+		episodes     []provider.Episode
+		episodesErr  error
+		lookupErr    error
+	}{
+		{name: "empty catalogue", episodesErr: errors.New("no episodes")},
+		{name: "no listed episodes"},
+		{name: "unavailable player", episodesErr: errors.New("no episodes"), lookupErr: errors.New("not available"), reason: "episodes_failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var lookups atomic.Int32
+			selected := provider.Episode{ShowID: "54492", Number: 24, Value: "24"}
+			client := malLookupTestProvider{raceTestProvider: raceTestProvider{
+				match: func(context.Context, int, []string, string) (provider.Anime, error) {
+					return provider.Anime{ID: "19"}, nil
+				},
+				episodes: func(context.Context, provider.Anime, string) ([]provider.Episode, error) {
+					return test.episodes, test.episodesErr
+				},
+				streams: func(_ context.Context, episode provider.Episode, _, _ string) ([]provider.Stream, error) {
+					if episode != selected {
+						t.Errorf("stream episode: %+v", episode)
+					}
+					return []provider.Stream{{URL: "https://video.test/24.m3u8"}}, nil
+				},
+			}, lookup: func(_ context.Context, malID, number int, _ string) (provider.Episode, error) {
+				lookups.Add(1)
+				if malID != 54492 || number != 24 {
+					t.Errorf("MAL lookup arguments: %d/%d", malID, number)
+				}
+				return selected, test.lookupErr
+			}}
+			config := DefaultConfig()
+			config.Providers = []string{"anipub"}
+			metadata := &cachingAniList{media: &anilist.Media{ID: 161645, IDMal: 54492, Title: "The Apothecary Diaries", AiredEpisodes: 24}}
+			service := NewServiceWithProviders(metadata, map[string]provider.Client{"anipub": client}, nil, nil, nil, nil, config, nil)
+			t.Cleanup(service.Close)
+			stream, episode, err := service.resolveStream(t.Context(), Episode{MediaID: 161645, Number: 24})
+			service.Close()
+			if test.reason != "" {
+				if err == nil || !strings.Contains(err.Error(), "anipub: "+test.reason) {
+					t.Fatalf("failure = %+v, %v", stream, err)
+				}
+			} else if err != nil || stream.URL == "" || episode.ProviderID != "54492" || episode.Value != "24" {
+				t.Fatalf("resolution = %+v, %+v, %v", stream, episode, err)
+			}
+			if lookups.Load() != 1 {
+				t.Fatalf("lookups = %d", lookups.Load())
+			}
+		})
+	}
+}

@@ -1353,30 +1353,8 @@ func (s *Service) providerEpisode(ctx context.Context, media anilist.Media, name
 		// A new season may already have an ID-addressed player before its
 		// title reaches the catalogue. Use AniList's MAL ID rather than guessing
 		// a title or season offset.
-		lookup, ok := s.providers[name].(provider.MALEpisodeLookup)
-		// The MAL player route is itself the authority on whether this episode
-		// exists. AniList's aired-episode count can be stale or unavailable (in
-		// particular for newly split seasons), so do not let that metadata block
-		// an exact-ID lookup; the provider confirms the route and Streams validates
-		// that it contains playable media before returning it.
-		if ctx.Err() == nil && ok && media.IDMal > 0 && number > 0 {
-			finish := streamlog.Start(ctx, "mal", "episode_lookup")
-			selected, lookupErr := lookup.LookupMALEpisode(ctx, media.IDMal, number, s.config.Translation)
-			if ctx.Err() != nil {
-				lookupErr = ctx.Err()
-			}
-			if lookupErr == nil && (selected.Number != number || selected.ShowID == "" || selected.Value == "") {
-				lookupErr = fmt.Errorf("provider MAL lookup returned an invalid episode")
-			}
-			finish(streamlog.Outcome(ctx, lookupErr))
-			if lookupErr != nil {
-				return Episode{}, "episode_unavailable", lookupErr
-			}
-			return Episode{
-				MediaID: media.ID, Number: number,
-				Title:    fmt.Sprintf("%s - Episode %d", media.Title, number),
-				Provider: name, ProviderID: selected.ShowID, Value: selected.Value,
-			}, "", nil
+		if episode, reason, ok, lookupErr := s.malEpisode(ctx, media, name, number); ok {
+			return episode, reason, lookupErr
 		}
 		return Episode{}, "match_failed", err
 	}
@@ -1384,11 +1362,16 @@ func (s *Service) providerEpisode(ctx context.Context, media anilist.Media, name
 		return Episode{}, "match_failed", ctx.Err()
 	}
 	items, err := s.providers[name].Episodes(ctx, providerAnime, s.config.Translation)
-	if err != nil {
-		return Episode{}, "episodes_failed", err
+	if err == nil && len(items) == 0 {
+		err = fmt.Errorf("provider returned no episodes")
 	}
-	if len(items) == 0 {
-		return Episode{}, "episodes_failed", fmt.Errorf("provider returned no episodes")
+	if err != nil {
+		// A matched catalogue entry can list only players the provider does not
+		// support; its MAL-addressed player may still serve the episode.
+		if episode, reason, ok, lookupErr := s.malEpisode(ctx, media, name, number); ok && lookupErr == nil {
+			return episode, reason, nil
+		}
+		return Episode{}, "episodes_failed", err
 	}
 	var selected provider.Episode
 	valid := false
@@ -1430,6 +1413,37 @@ func (s *Service) providerEpisode(ctx context.Context, media anilist.Media, name
 		Title:    fmt.Sprintf("%s - Episode %d", media.Title, selected.Number),
 		Provider: name, ProviderID: providerID, Value: selected.Value,
 	}, "", nil
+}
+
+// malEpisode resolves an episode through a provider's MAL-addressed player.
+// ok is false when the provider or media cannot use that route. The MAL player
+// route is itself the authority on whether this episode exists. AniList's
+// aired-episode count can be stale or unavailable (in particular for newly
+// split seasons), so do not let that metadata block an exact-ID lookup; the
+// provider confirms the route and Streams validates that it contains playable
+// media before returning it.
+func (s *Service) malEpisode(ctx context.Context, media anilist.Media, name string, number int) (Episode, string, bool, error) {
+	lookup, ok := s.providers[name].(provider.MALEpisodeLookup)
+	if ctx.Err() != nil || !ok || media.IDMal <= 0 || number <= 0 {
+		return Episode{}, "", false, nil
+	}
+	finish := streamlog.Start(ctx, "mal", "episode_lookup")
+	selected, err := lookup.LookupMALEpisode(ctx, media.IDMal, number, s.config.Translation)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err == nil && (selected.Number != number || selected.ShowID == "" || selected.Value == "") {
+		err = fmt.Errorf("provider MAL lookup returned an invalid episode")
+	}
+	finish(streamlog.Outcome(ctx, err))
+	if err != nil {
+		return Episode{}, "episode_unavailable", true, err
+	}
+	return Episode{
+		MediaID: media.ID, Number: number,
+		Title:    fmt.Sprintf("%s - Episode %d", media.Title, number),
+		Provider: name, ProviderID: selected.ShowID, Value: selected.Value,
+	}, "", true, nil
 }
 
 func (s *Service) resumePosition(ctx context.Context, episode Episode) float64 {
