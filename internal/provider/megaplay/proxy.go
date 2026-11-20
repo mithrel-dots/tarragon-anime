@@ -106,31 +106,14 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, r.Method, endpoint, nil)
+	resp, err := p.fetch(ctx, r, endpoint, entry.headers)
 	if err != nil {
-		http.Error(w, "invalid media request", http.StatusBadGateway)
-		return
-	}
-	for _, key := range []string{"Referer", "Origin", "User-Agent"} {
-		if value := entry.headers[key]; value != "" {
-			req.Header.Set(key, value)
-		}
-	}
-	if value := r.Header.Get("Range"); value != "" {
-		req.Header.Set("Range", value)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		http.Error(w, "media upstream unavailable", http.StatusBadGateway)
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		http.Error(w, fmt.Sprintf("media upstream status %d", resp.StatusCode), http.StatusBadGateway)
-		return
-	}
 	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
 		if value := resp.Header.Get(key); value != "" {
 			w.Header().Set(key, value)
@@ -146,5 +129,49 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodGet {
 		_, _ = io.Copy(w, resp.Body)
+	}
+}
+
+// retryDelays space out retries of a failed segment. MegaPlay's CDN refuses
+// bursts of requests, and FFmpeg skips a segment that keeps failing, so a
+// player prefetching ahead would otherwise reach a premature end of file.
+var retryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+
+func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, headers map[string]string) (*http.Response, error) {
+	var last error
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, r.Method, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid media request")
+		}
+		for _, key := range []string{"Referer", "Origin", "User-Agent"} {
+			if value := headers[key]; value != "" {
+				req.Header.Set(key, value)
+			}
+		}
+		if value := r.Header.Get("Range"); value != "" {
+			req.Header.Set("Range", value)
+		}
+		resp, err := p.client.Do(req)
+		switch {
+		case err != nil:
+			last = fmt.Errorf("media upstream unavailable")
+		case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent:
+			return resp, nil
+		default:
+			resp.Body.Close()
+			last = fmt.Errorf("media upstream status %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+				return nil, last
+			}
+		}
+		if attempt >= len(retryDelays) {
+			return nil, last
+		}
+		select {
+		case <-ctx.Done():
+			return nil, last
+		case <-time.After(retryDelays[attempt]):
+		}
 	}
 }
