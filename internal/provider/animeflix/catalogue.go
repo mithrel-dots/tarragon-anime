@@ -20,6 +20,12 @@ const maxSearchPages = 100
 var verifiedSeasons = map[int]struct {
 	slug, season, name, title string
 }{
+	161645: {
+		slug:   "the-apothecary-diaries",
+		season: "1",
+		name:   "The Apothecary Diaries",
+		title:  "The Apothecary Diaries",
+	},
 	182205: {
 		slug:   "that-time-i-got-reincarnated-as-a-slime",
 		season: "4",

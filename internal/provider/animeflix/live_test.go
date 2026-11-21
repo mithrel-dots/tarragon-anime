@@ -20,6 +20,10 @@ func TestLiveMyStreamSlimeSeason4(t *testing.T) {
 	testLiveMyStream(t, 182205, []string{"That Time I Got Reincarnated as a Slime Season 4"}, 5)
 }
 
+func TestLiveMyStreamApothecaryDiaries(t *testing.T) {
+	testLiveMyStream(t, 161645, []string{"The Apothecary Diaries"}, 4)
+}
+
 func testLiveMyStream(t *testing.T, mediaID int, aliases []string, number int) {
 	t.Helper()
 	client := NewClient(&http.Client{Timeout: 20 * time.Second})
