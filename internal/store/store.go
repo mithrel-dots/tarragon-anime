@@ -18,7 +18,7 @@ type Store struct {
 	db *sql.DB
 }
 
-const schemaVersion = 4
+const schemaVersion = 5
 
 type columnShape struct {
 	name         string
@@ -495,6 +495,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		case 4:
 			statements = []string{
 				`ALTER TABLE media ADD COLUMN aired_episodes INTEGER NOT NULL DEFAULT -1`,
+			}
+		case 5:
+			statements = []string{
+				`CREATE INDEX watch_progress_media_write_seq ON watch_progress(anilist_id, write_seq DESC)`,
 			}
 		default:
 			return fmt.Errorf("no migration for SQLite schema version %d", target)

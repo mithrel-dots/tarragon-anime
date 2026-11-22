@@ -352,8 +352,8 @@ func TestMigrateV3PreservesMediaWithUnknownAiredEpisodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer state.Close()
-	if got := databaseVersion(t, state.db); got != 4 {
-		t.Fatalf("user_version = %d, want 4", got)
+	if got := databaseVersion(t, state.db); got != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", got, schemaVersion)
 	}
 	var kind, defaultValue string
 	var notNull int
@@ -385,6 +385,36 @@ func TestMigrateV3PreservesMediaWithUnknownAiredEpisodes(t *testing.T) {
 		if updatedAt != 100 {
 			t.Fatalf("media %d updated_at = %d, want 100", want.ID, updatedAt)
 		}
+	}
+}
+
+func TestMigrateV4IndexesLatestProgressPerTitle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "anime.db")
+	db := createLegacyDatabase(t, path, 4)
+	mustExec(t, db, `INSERT INTO watch_progress VALUES (20, 9, 0, 0, 1, 200, 1), (20, 2, 0, 0, 1, 100, 2)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	var id, parent, unused int
+	var detail string
+	if err := state.db.QueryRowContext(t.Context(), `
+		EXPLAIN QUERY PLAN SELECT episode FROM watch_progress
+		WHERE anilist_id = 20 ORDER BY write_seq DESC LIMIT 1`,
+	).Scan(&id, &parent, &unused, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail, "watch_progress_media_write_seq") {
+		t.Fatalf("latest per-title progress query plan = %q", detail)
+	}
+	progress, found, err := state.MediaProgress(t.Context(), 20)
+	if err != nil || !found || progress.Episode != 2 {
+		t.Fatalf("MediaProgress() = %#v, %v, %v; want episode 2", progress, found, err)
 	}
 }
 
@@ -636,6 +666,9 @@ func createLegacyDatabase(t *testing.T, path string, version int) *sql.DB {
 			)`,
 			`INSERT INTO progress_write_sequence (id, value) VALUES (1, 0)`,
 		)
+	}
+	if version >= 4 {
+		statements = append(statements, `ALTER TABLE media ADD COLUMN aired_episodes INTEGER NOT NULL DEFAULT -1`)
 	}
 	for _, statement := range statements {
 		mustExec(t, db, statement)
