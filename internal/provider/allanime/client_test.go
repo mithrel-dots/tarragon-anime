@@ -111,7 +111,7 @@ func TestMatchChecksAniListIDsAcrossAliases(t *testing.T) {
 				_, _ = io.WriteString(w, `{"data":{"shows":{"edges":[`+edges+`]}}}`)
 			}))
 			defer server.Close()
-			client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")
+			client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://web.test")
 			got, err := client.Match(t.Context(), 154587, []string{"Frieren", "Sousou no Frieren"}, "sub")
 			if got.ID != tt.want || (err == nil) != (tt.want != "") {
 				t.Fatalf("Match() = %+v, %v; want show ID %q", got, err, tt.want)
