@@ -828,7 +828,7 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 	observeCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	observeErr := make(chan error, 1)
-	go observeNetwork(page, e.browser.Context(observeCtx).Event(), col, observeErr)
+	go observeNetwork(page.Context(observeCtx), e.browser.Context(observeCtx).Event(), col, observeErr)
 	if err := attachFrames.Call(page); err != nil {
 		return nil, engineFailure{fmt.Errorf("observe isolated frames: %w", err)}
 	}
@@ -880,11 +880,12 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 				}
 			}
 			if col.exhausted() {
-				var button *rod.Element
+				var playButton *playerButton
+				var sourceButton *rod.Element
 				var label string
 				var err error
 				if !playAttempted {
-					button, err = findPlayButton(page, req.PlayButtonPath)
+					playButton, err = findPlayButton(page, req.PlayButtonPath)
 				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -892,9 +893,9 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 				if !col.exhausted() || col.challenged() {
 					continue
 				}
-				play := button != nil
-				if err == nil && button == nil {
-					button, label, err = nextSourceButton(page, req.FallbackSelector, tried)
+				play := playButton != nil
+				if err == nil && !play {
+					sourceButton, label, err = nextSourceButton(page, req.FallbackSelector, tried)
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
@@ -902,15 +903,15 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 						continue
 					}
 				}
-				if err == nil && button != nil {
+				if err == nil && (play || sourceButton != nil) {
 					err = e.withInteraction(ctx, page, col, func() error {
 						foregrounded = true
 						// The selected frame/button or paused state may have changed
 						// while another page owned foreground input. Revalidate in full.
 						if play {
-							button, err = findPlayButton(page, req.PlayButtonPath)
+							playButton, err = findPlayButton(page, req.PlayButtonPath)
 						} else {
-							button, label, err = nextSourceButton(page, req.FallbackSelector, tried)
+							sourceButton, label, err = nextSourceButton(page, req.FallbackSelector, tried)
 						}
 						if err != nil {
 							return err
@@ -918,7 +919,7 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 						if ctx.Err() != nil {
 							return ctx.Err()
 						}
-						if button == nil || !col.exhausted() || col.challenged() {
+						if (playButton == nil && sourceButton == nil) || !col.exhausted() || col.challenged() {
 							return nil
 						}
 						// Reset before Click: its handler may request media immediately.
@@ -947,7 +948,11 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 								e.logger.Printf("browser source fallback attempt=%d", len(tried))
 							}
 						}
-						err = button.Click(proto.InputMouseButtonLeft, 1)
+						if play {
+							err = playButton.click(page)
+						} else {
+							err = sourceButton.Click(proto.InputMouseButtonLeft, 1)
+						}
 						if finishPlay != nil {
 							if err == nil && ctx.Err() == nil {
 								finishPlay("resolved", "click_dispatched")
@@ -1010,7 +1015,7 @@ func (e *chromeEngine) withInteraction(ctx context.Context, root *rod.Page, col 
 	}
 }
 
-func findPlayButton(page *rod.Page, path []string) (*rod.Element, error) {
+func findPlayButton(page *rod.Page, path []string) (*playerButton, error) {
 	if len(path) == 0 || len(path) > maxPlayFrames+1 {
 		return nil, nil
 	}
@@ -1019,6 +1024,8 @@ func findPlayButton(page *rod.Page, path []string) (*rod.Element, error) {
 			return nil, nil
 		}
 	}
+	var boundaries []frameBoundary
+	targetRoot := page
 	for _, selector := range path[:len(path)-1] {
 		frames, err := page.Elements(selector)
 		if err != nil || len(frames) != 1 {
@@ -1032,9 +1039,17 @@ func findPlayButton(page *rod.Page, path []string) (*rod.Element, error) {
 		if err != nil || !visible {
 			return nil, err
 		}
-		page, err = frames[0].Frame()
+		frame, err := frames[0].Frame()
 		if err != nil {
 			return nil, err
+		}
+		page, err = isolatedFramePage(frame)
+		if err != nil {
+			return nil, err
+		}
+		if page != frame {
+			boundaries = append(boundaries, frameBoundary{owner: frames[0], parent: targetRoot})
+			targetRoot = page
 		}
 	}
 	videos, err := page.Elements("video")
@@ -1066,7 +1081,7 @@ func findPlayButton(page *rod.Page, path []string) (*rod.Element, error) {
 		if !paused.Value.Bool() {
 			return nil, nil
 		}
-		return button, nil
+		return &playerButton{Element: button, boundaries: boundaries}, nil
 	}
 	return nil, page.GetContext().Err()
 }
