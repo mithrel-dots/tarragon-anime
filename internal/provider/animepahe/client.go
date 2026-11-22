@@ -511,7 +511,10 @@ func solveChallenge(ctx context.Context, baseURL string) ([]*http.Cookie, error)
 		return nil, fmt.Errorf("Chromium executable not found; refusing managed browser download")
 	}
 	err := rod.Try(func() {
-		browserLauncher := launcher.New().Bin(binary).Headless(true).Context(ctx).Set("user-agent", userAgent)
+		browserLauncher := launcher.New().Bin(binary).Headless(true).Context(ctx).
+			Set("user-agent", userAgent).
+			Set("disable-features", "TranslateUI").
+			Delete("disable-site-isolation-trials")
 		defer func() {
 			browserLauncher.Kill()
 			browserLauncher.Cleanup()

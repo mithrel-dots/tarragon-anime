@@ -720,11 +720,9 @@ func newChromeEngine(ctx context.Context, opts Options) (engine, error) {
 		// Must match what the visible clearance window sends, or the cookie it
 		// earned is rejected here and the capture is challenged all over again.
 		Set("user-agent", userAgentFor(bin)).
-		// Keeping player iframes in the host process means a single Network
-		// session observes the whole player stack, with no race against
-		// attaching to out-of-process frame targets.
-		Set("disable-features", "IsolateOrigins,site-per-process,Translate").
-		Set("disable-site-isolation-trials").
+		// Replace Rod's default feature list, which disables site isolation.
+		Set("disable-features", "Translate").
+		Delete("disable-site-isolation-trials").
 		// Origins behind a bot check refuse browsers that advertise
 		// automation, which would make every capture fail the challenge.
 		Delete("enable-automation").
@@ -826,17 +824,14 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 	}
 
 	col := newCollector(req)
-	// Observers are attached to a blank page before navigating so requests
-	// made during the very first document load cannot be missed.
-	stop := page.EachEvent(
-		func(ev *proto.NetworkRequestWillBeSent) { col.request(ev) },
-		func(ev *proto.NetworkResponseReceived) { col.response(ev) },
-		func(ev *proto.NetworkRequestWillBeSentExtraInfo) { col.extraInfo(ev) },
-		func(ev *proto.NetworkLoadingFailed) { col.failed(ev) },
-		func(ev *proto.NetworkDataReceived) { col.data(ev) },
-		func(*proto.PageLoadEventFired) { col.loaded() },
-	)
-	go stop()
+	col.rootFrame = page.FrameID
+	observeCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	observeErr := make(chan error, 1)
+	go observeNetwork(page, e.browser.Context(observeCtx).Event(), col, observeErr)
+	if err := attachFrames.Call(page); err != nil {
+		return nil, engineFailure{fmt.Errorf("observe isolated frames: %w", err)}
+	}
 
 	if err := page.Navigate(req.PageURL); err != nil {
 		return nil, fmt.Errorf("open %s: %w", req.PageURL, err)
@@ -851,6 +846,8 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case err := <-observeErr:
+			return nil, err
 		case <-ticker.C:
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -1109,8 +1106,9 @@ func nextSourceButton(page *rod.Page, selector string, tried map[string]bool) (*
 // collector turns the raw CDP event stream into accepted candidates. Every
 // method is safe to call from the event loop and the waiting goroutine.
 type collector struct {
-	req   Request
-	start time.Time
+	req       Request
+	start     time.Time
+	rootFrame proto.PageFrameID
 
 	mu         sync.Mutex
 	source     string
@@ -1198,7 +1196,7 @@ func (c *collector) response(ev *proto.NetworkResponseReceived) {
 	}
 	// A bot check replaces the page itself, so only the top document's status
 	// is meaningful; sub-resource failures are normal on ad-heavy pages.
-	if ev.Type == proto.NetworkResourceTypeDocument && ev.Response.URL == c.req.PageURL {
+	if ev.Type == proto.NetworkResourceTypeDocument && ev.Response.URL == c.req.PageURL && ev.FrameID == c.rootFrame {
 		c.docStatus = ev.Response.Status
 	}
 }
