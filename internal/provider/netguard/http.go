@@ -48,12 +48,18 @@ type transport struct {
 	public bool
 }
 
+type dialDeadlineKey struct{}
+
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !httpURL(req.URL) || (t.public && !publicHost(req.URL.Hostname())) {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
 		return nil, ErrDestination
+	}
+	if deadline, ok := req.Context().Deadline(); t.public && ok {
+		// net/http detaches connection dials from the request but preserves context values.
+		req = req.WithContext(context.WithValue(req.Context(), dialDeadlineKey{}, deadline))
 	}
 	return t.base.RoundTrip(req)
 }
@@ -103,7 +109,11 @@ func publicDial(
 		if err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		deadline := time.Now().Add(30 * time.Second)
+		if requestDeadline, ok := ctx.Value(dialDeadlineKey{}).(time.Time); ok && requestDeadline.Before(deadline) {
+			deadline = requestDeadline
+		}
+		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		ips := []netip.Addr{}
 		if ip, err := netip.ParseAddr(host); err == nil {
@@ -123,7 +133,7 @@ func publicDial(
 			}
 		}
 		var last error
-		deadline, _ := ctx.Deadline()
+		deadline, _ = ctx.Deadline()
 		for i, ip := range ips {
 			if err := ctx.Err(); err != nil {
 				return nil, err

@@ -138,6 +138,49 @@ func TestPublicDialLeavesTimeForLaterAddresses(t *testing.T) {
 	}
 }
 
+func TestClientDialFallbackFitsRequestTimeout(t *testing.T) {
+	client := NewClient(&http.Client{Timeout: 900 * time.Millisecond})
+	defer client.CloseIdleConnections()
+	guarded := client.Transport.(transport).base.(*http.Transport)
+	guarded.DialContext = publicDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("8.8.8.8"),
+			netip.MustParseAddr("9.9.9.9"),
+		}, nil
+	}, func(ctx context.Context, _, addr string) (net.Conn, error) {
+		switch addr {
+		case "1.1.1.1:80", "8.8.8.8:80":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "9.9.9.9:80":
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(serverConn)); err == nil {
+					_, _ = io.WriteString(serverConn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+			}()
+			return clientConn, nil
+		default:
+			return nil, errors.New("unexpected dial address")
+		}
+	})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://media.test/video", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("third address did not connect before Client.Timeout: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("fallback response = %q, %v", body, err)
+	}
+}
+
 func TestClientGuardsRedirectsAndDisablesProxy(t *testing.T) {
 	failure := errors.New("original proxy or dial hook must not run")
 	base := &http.Transport{
