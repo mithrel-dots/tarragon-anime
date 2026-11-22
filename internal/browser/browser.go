@@ -1030,7 +1030,7 @@ func findPlayButton(page *rod.Page, path []string) (*playerButton, error) {
 			return nil, nil
 		}
 	}
-	var boundaries []frameBoundary
+	var framesToPlayer []frameBoundary
 	targetRoot := page
 	for _, selector := range path[:len(path)-1] {
 		frames, err := page.Elements(selector)
@@ -1053,10 +1053,13 @@ func findPlayButton(page *rod.Page, path []string) (*playerButton, error) {
 		if err != nil {
 			return nil, err
 		}
+		boundary := frameBoundary{owner: frames[0]}
 		if page != frame {
-			boundaries = append(boundaries, frameBoundary{owner: frames[0], parent: targetRoot})
+			boundary.parent = targetRoot
+			boundary.child = page
 			targetRoot = page
 		}
+		framesToPlayer = append(framesToPlayer, boundary)
 	}
 	videos, err := page.Elements("video")
 	if err != nil || len(videos) != 1 {
@@ -1087,7 +1090,7 @@ func findPlayButton(page *rod.Page, path []string) (*playerButton, error) {
 		if !paused.Value.Bool() {
 			return nil, nil
 		}
-		return &playerButton{Element: button, boundaries: boundaries}, nil
+		return &playerButton{Element: button, video: videos[0], frames: framesToPlayer}, nil
 	}
 	return nil, page.GetContext().Err()
 }

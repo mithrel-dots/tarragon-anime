@@ -25,13 +25,23 @@ func TestLiveLocalIsolatedFrameCapture(t *testing.T) {
 		mode := r.URL.Query().Get("mode")
 		switch r.URL.Path {
 		case "/watch":
-			fmt.Fprintf(w, `<!doctype html><iframe id="wrapper" style="margin:20px;width:560px;height:410px" src="/wrapper?mode=%s"></iframe>`, mode)
+			io.WriteString(w, `<!doctype html>`)
+			if mode == "scroll" {
+				io.WriteString(w, `<style>html{scroll-behavior:smooth}</style><div style="height:2400px"></div>`)
+			}
+			fmt.Fprintf(w, `<iframe id="wrapper" style="margin:20px;width:560px;height:410px" src="/wrapper?mode=%s"></iframe>`, mode)
 			if mode == "covered" {
 				io.WriteString(w, `<div style="position:fixed;inset:0;z-index:1" onclick="fetch('/unexpected')"></div>`)
+			}
+			if mode == "dynamic" {
+				io.WriteString(w, `<div id="cover" hidden style="position:fixed;inset:0;z-index:1" onpointerdown="this.dataset.press='yes'"></div>`)
 			}
 		case "/wrapper":
 			fmt.Fprintf(w, `<!doctype html><iframe id="embed" style="margin:50px;width:400px;height:260px" src="%s/middle?mode=%s"></iframe>`, middle, mode)
 		case "/middle":
+			if mode == "scroll" {
+				io.WriteString(w, `<!doctype html><style>html{scroll-behavior:smooth}</style><div style="height:600px"></div>`)
+			}
 			fmt.Fprintf(w, `<iframe id="player" style="margin:20px" src="%s/player?mode=%s"></iframe>`, local, mode)
 		case "/player":
 			fmt.Fprintf(w, `<!doctype html><video hidden></video>
@@ -43,6 +53,12 @@ function media() {
   return fetch('/redirect', {headers:{Authorization:'fixture'}});
 }
 if (!mode) media();
+if (mode === 'dynamic') {
+  const cover = top.document.querySelector('#cover');
+  const button = document.querySelector('#play');
+  button.onpointerenter = () => { cover.hidden = false; };
+  button.onpointerdown = () => { cover.dataset.press = 'yes'; };
+}
 </script>`, mode)
 		case "/unexpected":
 			coveredClicks.Add(1)
@@ -91,7 +107,34 @@ if (!mode) media();
 		Accept:  func(c Candidate) bool { return strings.HasSuffix(c.URL, "/episode.m3u8") },
 		Settle:  100 * time.Millisecond,
 	}
-	for _, mode := range []string{"", "click", "covered"} {
+	path := []string{"iframe#wrapper", "iframe#embed", "iframe#player", "button#play"}
+	t.Run("dynamic-cover", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		page, err := eng.browser.Context(ctx).Page(proto.TargetCreateTarget{URL: watch + "?mode=dynamic"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer page.Close()
+		if err := page.WaitLoad(); err != nil {
+			t.Fatal(err)
+		}
+		button, err := findPlayButton(page, path)
+		if err != nil || button == nil {
+			t.Fatalf("findPlayButton: %v, %v", button, err)
+		}
+		if err := button.click(page); !errors.Is(err, ErrClickFailed) {
+			t.Fatalf("click with cover added on pointer entry = %v, want ErrClickFailed", err)
+		}
+		state, err := page.Eval(`() => {
+			const cover = document.querySelector('#cover');
+			return !cover.hidden && !cover.dataset.press
+		}`)
+		if err != nil || !state.Value.Bool() {
+			t.Fatalf("cover did not appear without a mouse press: %v, %v", state, err)
+		}
+	})
+	for _, mode := range []string{"", "click", "scroll", "covered"} {
 		t.Run("mode="+mode, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), noMediaGrace+8*time.Second)
@@ -99,7 +142,7 @@ if (!mode) media();
 			req := req
 			if mode != "" {
 				req.PageURL += "?mode=" + mode
-				req.PlayButtonPath = []string{"iframe#wrapper", "iframe#embed", "iframe#player", "button#play"}
+				req.PlayButtonPath = path
 			}
 			found, err := eng.capture(ctx, req)
 			if mode == "covered" {
