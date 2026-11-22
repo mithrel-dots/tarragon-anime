@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 // captureFunc adapts a function to the Resolver interface so stream resolution
@@ -58,7 +59,7 @@ func catalogueServer(t *testing.T) *httptest.Server {
 // rather than failing where anyone can see it.
 func TestMatchRequiresAnExactTitle(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 
 	anime, err := client.Match(context.Background(), 182205, []string{"Test Show Season 4"}, "sub")
 	if err != nil {
@@ -77,7 +78,7 @@ func TestMatchRequiresAnExactTitle(t *testing.T) {
 // otherwise exact title must still match across them.
 func TestMatchNormalizesPunctuation(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 
 	anime, err := client.Match(context.Background(), 1, []string{"test show: specials"}, "sub")
 	if err != nil {
@@ -92,7 +93,7 @@ func TestMatchNormalizesPunctuation(t *testing.T) {
 // reading only the list silently loses the first episode.
 func TestEpisodesIncludeTheOneOutsideTheList(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 
 	episodes, err := client.Episodes(context.Background(), Anime{ID: "8347"}, "sub")
 	if err != nil {
@@ -118,7 +119,7 @@ func TestEpisodeCacheAndRateLimitErrors(t *testing.T) {
 		io.WriteString(w, `{"local":{"link":"src=/play/123/1/sub"}}`)
 	}))
 	defer server.Close()
-	c := NewClientWithBaseURL(server.Client(), server.URL)
+	c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	show := Anime{ID: "123"}
 	if _, err := c.Episodes(t.Context(), show, "sub"); err == nil || !strings.Contains(err.Error(), "rate limit") {
 		t.Fatalf("lost upstream error: %v", err)
@@ -184,7 +185,7 @@ func TestMatchResolvesASingleObjectResult(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	anime, err := client.Match(context.Background(), 7, []string{"Only Match"}, "sub")
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
@@ -210,7 +211,7 @@ func TestLegacyVideoEpisodesPreserveOpaqueIDs(t *testing.T) {
 		io.WriteString(w, `{"local":{"name":"Episode 1","link":"src=https://anipub.test/video/107257/sub","ep":[{"link":"src=https://anipub.test/video/107259/sub"},{"link":"src=https://anipub.test/video/107260/sub"}]}}`)
 	}))
 	defer server.Close()
-	c := NewClientWithBaseURL(server.Client(), server.URL)
+	c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	episodes, err := c.Episodes(t.Context(), Anime{ID: "2454"}, "sub")
 	want := []Episode{{ShowID: "2454", Number: 1, Value: "video:107257"}, {ShowID: "2454", Number: 2, Value: "video:107259"}, {ShowID: "2454", Number: 3, Value: "video:107260"}}
 	if err != nil || !reflect.DeepEqual(episodes, want) {
@@ -234,7 +235,7 @@ func TestLookupEpisodeRecoversStaleCatalogueWithoutRenumbering(t *testing.T) {
 		]}}`)
 	}))
 	defer server.Close()
-	c := NewClientWithBaseURL(server.Client(), server.URL)
+	c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	defer c.Close()
 	show := Anime{ID: "8327", AniListID: 189046}
 	for _, number := range []int{2, 3, 19} {
@@ -268,7 +269,7 @@ func TestLookupEpisodeDoesNotGuessOpaqueOrConflictingRoutes(t *testing.T) {
 				io.WriteString(w, test.body)
 			}))
 			defer server.Close()
-			c := NewClientWithBaseURL(server.Client(), server.URL)
+			c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 			defer c.Close()
 			show := Anime{ID: "8327"}
 			if episode, err := c.LookupEpisode(t.Context(), show, 19, "sub"); err == nil {
@@ -301,7 +302,7 @@ func TestLookupEpisodeDoesNotGuessOpaqueOrConflictingRoutes(t *testing.T) {
 
 func TestLookupEpisodeValidationAndUnavailableMedia(t *testing.T) {
 	server := catalogueServer(t)
-	c := NewClientWithBaseURL(server.Client(), server.URL)
+	c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	defer c.Close()
 	show := Anime{ID: "8347"}
 	for _, number := range []int{0, -1} {
@@ -325,7 +326,7 @@ func TestLookupEpisodeValidationAndUnavailableMedia(t *testing.T) {
 
 func TestNativeFailureWithoutBrowserIsReported(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 
 	_, err := client.Streams(context.Background(), Episode{ShowID: "59970", Number: 1, Value: "1"}, "sub", "best")
 	if err == nil || !strings.Contains(err.Error(), "load AniPub player") {
@@ -338,7 +339,7 @@ func TestNativeFailureWithoutBrowserIsReported(t *testing.T) {
 // rendition the page happened to request first.
 func TestStreamsPreferTheMasterPlaylist(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 
 	master := "https://cdn.test/anime/abc/def/master.m3u8"
 	subtitle := "https://subs.test/anime/abc/def/subtitles/eng.vtt"
@@ -371,7 +372,7 @@ func TestStreamsPreferTheMasterPlaylist(t *testing.T) {
 // served from the cache and dropped again when playback reports a failure.
 func TestStreamsAreCachedUntilInvalidated(t *testing.T) {
 	server := catalogueServer(t)
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	t.Cleanup(client.Close)
 
 	captures := 0

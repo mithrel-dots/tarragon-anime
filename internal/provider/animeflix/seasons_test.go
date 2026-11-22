@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestVerifiedSeasonSurvivesCachedMapping(t *testing.T) {
@@ -27,7 +28,7 @@ func TestVerifiedSeasonSurvivesCachedMapping(t *testing.T) {
 			{"season":"4","episode":"1","epId":"%s-4x1"}]}}`, slug, slug, slug, slug)
 	}))
 	defer server.Close()
-	client := NewClientWithEndpoints(server.Client(), server.URL, "")
+	client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "")
 	match, err := client.Match(t.Context(), 182205, []string{"Tensei Shitara Slime Datta Ken 4th Season"}, "sub")
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func TestVerifiedSeasonFailsClosedWhenCatalogueChanges(t *testing.T) {
 				}})
 			}))
 			defer server.Close()
-			client := NewClientWithEndpoints(server.Client(), server.URL, "")
+			client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "")
 			if _, err := client.Match(t.Context(), 182205, nil, "sub"); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("expected %q, got %v", test.want, err)
 			}

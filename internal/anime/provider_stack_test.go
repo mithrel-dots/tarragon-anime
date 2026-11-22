@@ -17,6 +17,7 @@ import (
 	"tarragon-anime/internal/mpv"
 	"tarragon-anime/internal/provider"
 	"tarragon-anime/internal/provider/anipub"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 type stackTestProvider struct {
@@ -216,7 +217,7 @@ func TestProviderEpisodeUsesPlaybackShowID(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := anipub.NewClientWithBaseURL(server.Client(), server.URL)
+	client := anipub.NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	t.Cleanup(client.Close)
 	var capturedURL string
 	captures := 0

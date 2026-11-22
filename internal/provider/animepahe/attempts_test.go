@@ -29,8 +29,8 @@ func TestStreamsAttemptLogsPreserveQualityOrder(t *testing.T) {
 			if quality == "worst" {
 				unsupportedRes, firstRes, lastRes = 240, 480, 1080
 			}
-			var server *httptest.Server
-			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			const mediaURL = "https://video.test/media/stream.m3u8?sig=media-secret"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/play/session/episode":
 					fmt.Fprintf(w, `<button data-src="https://unknown.test/secret?token=unsupported-secret" data-resolution="%d" data-audio="jpn"><button data-src="https://unknown.test/secret?token=unsupported-secret" data-resolution="%d" data-audio="jpn"><button data-src="https://kwik.cx/e/failure?token=failure-secret" data-resolution="%d" data-audio="jpn"><button data-src="https://kwik.cx/e/failure?token=failure-secret" data-resolution="%d" data-audio="jpn"><button data-src="https://kwik.si/e/winner?token=query-secret" data-resolution="720" data-audio="jpn"><button data-src="https://kwik.cx/e/never-attempted" data-resolution="%d" data-audio="jpn"><button data-src="https://unknown.test/never-attempted" data-resolution="%d" data-audio="jpn"><button data-src="https://kwik.cx/e/wrong-language" data-resolution="720" data-audio="eng">`, unsupportedRes, unsupportedRes, firstRes, firstRes, lastRes, lastRes)
@@ -40,7 +40,7 @@ func TestStreamsAttemptLogsPreserveQualityOrder(t *testing.T) {
 					}
 					http.Error(w, "https://secret.test/?token=body-secret Authorization: Bearer header-secret Cookie: cookie-secret", http.StatusBadGateway)
 				case "/e/winner":
-					fmt.Fprintf(w, `eval(function(p,a,c,k,e,d){return p}('0',62,1,'%s/media/stream.m3u8?sig=media-secret'.split('|'),0,{}))`, server.URL)
+					fmt.Fprintf(w, `eval(function(p,a,c,k,e,d){return p}('0',62,1,'%s'.split('|'),0,{}))`, mediaURL)
 				case "/media/stream.m3u8":
 					if r.Header.Get("Referer") != "https://kwik.si/" {
 						t.Errorf("playback referer = %q", r.Header.Get("Referer"))
@@ -75,7 +75,7 @@ func TestStreamsAttemptLogsPreserveQualityOrder(t *testing.T) {
 			}
 			cancel()
 			stream := streams[0]
-			if stream.Source != "kwik-3" || stream.URL != server.URL+"/media/stream.m3u8?sig=media-secret" || stream.Headers["Referer"] != "https://kwik.si/" {
+			if stream.Source != "kwik-3" || stream.URL != mediaURL || stream.Headers["Referer"] != "https://kwik.si/" {
 				t.Fatalf("unexpected winning metadata: %#v", stream)
 			}
 			for source, outcome := range map[string]string{
@@ -100,7 +100,7 @@ func TestStreamsAttemptLogsPreserveQualityOrder(t *testing.T) {
 			for name, value := range stream.Headers {
 				req.Header.Set(name, value)
 			}
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := client.http.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}

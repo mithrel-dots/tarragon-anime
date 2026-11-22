@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"tarragon-anime/internal/provider/megaplay"
+	"tarragon-anime/internal/provider/netguard"
 )
 
 var (
@@ -97,5 +98,9 @@ func (c *Client) probeMP4(ctx context.Context, endpoint string, headers map[stri
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return response.Request.URL.String(), nil
+	final := response.Request.URL.String()
+	if !netguard.SafeHandoff(final) {
+		return "", netguard.ErrDestination
+	}
+	return final, nil
 }

@@ -20,6 +20,7 @@ import (
 	"tarragon-anime/internal/browser"
 	"tarragon-anime/internal/provider/megaplay"
 	"tarragon-anime/internal/provider/megaplay/megaplaytest"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func encryptFixture(t *testing.T, value string) string {
@@ -71,7 +72,7 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 			file, _ := json.Marshal(map[string]string{"file": server.URL + "/media/" + id + "/master.m3u8"})
 			json.NewEncoder(w).Encode(map[string]any{
 				"enc":    encryptFixture(t, string(file)),
-				"tracks": []map[string]string{{"file": server.URL + "/subs.vtt", "label": "English", "kind": "captions"}},
+				"tracks": []map[string]string{{"file": "https://subs.test/subs.vtt", "label": "English", "kind": "captions"}},
 			})
 		case "/media/101/master.m3u8", "/media/102/master.m3u8":
 			fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080\n1080.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n720.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n360.m3u8\n")
@@ -97,7 +98,7 @@ func testNativeStreamsQualityTranslationAndPlaybackLifetime(t *testing.T, curren
 		}
 	}))
 	defer server.Close()
-	httpClient := server.Client()
+	httpClient := providertest.LocalClient(server)
 	httpClient.Jar, _ = cookiejar.New(nil)
 	origin, _ := url.Parse(server.URL)
 	httpClient.Jar.SetCookies(origin, []*http.Cookie{{Name: "player", Value: "private", Path: "/"}})
@@ -181,7 +182,7 @@ func TestNativeSourceCipherRefusesPageOverrides(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			c := NewClientWithBaseURL(server.Client(), server.URL)
+			c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 			defer c.Close()
 			_, err := c.Streams(t.Context(), Episode{ShowID: "61316", Number: 19}, "sub", "best")
 			if err == nil || !strings.Contains(err.Error(), "configuration override") {
@@ -222,7 +223,7 @@ func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
 				t.Errorf("wrong source id: %s", id)
 			}
 			file, _ := json.Marshal(map[string]string{"file": server.URL + "/anime/fixture/master.m3u8"})
-			subs := server.URL + "/subtitles/"
+			subs := "https://subs.test/subtitles/"
 			json.NewEncoder(w).Encode(map[string]any{
 				"enc": encryptFixture(t, string(file)),
 				"tracks": []map[string]any{
@@ -250,7 +251,7 @@ func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c := NewClientWithBaseURL(server.Client(), server.URL)
+	c := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	defer c.Close()
 	get := func(t *testing.T, raw string) string {
 		t.Helper()
@@ -276,7 +277,7 @@ func TestNativeStreamsSelectAudioFromSharedMultiAudioMaster(t *testing.T) {
 				t.Fatalf("Streams: %v, %v", streams, err)
 			}
 			stream := streams[0]
-			if want := map[bool]string{true: server.URL + test.subtitle, false: ""}[test.subtitle != ""]; stream.Subtitle != want {
+			if want := map[bool]string{true: "https://subs.test" + test.subtitle, false: ""}[test.subtitle != ""]; stream.Subtitle != want {
 				t.Fatalf("subtitle = %q, want %q", stream.Subtitle, want)
 			}
 			master := get(t, stream.URL)

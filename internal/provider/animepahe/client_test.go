@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestMatchAndEpisodes(t *testing.T) {
@@ -27,7 +28,7 @@ func TestMatchAndEpisodes(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	match, err := client.Match(context.Background(), 154587, []string{"Frieren: Beyond Journey's End"}, "sub")
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +88,7 @@ func TestGetChallengeUsesSolverCookiesAndContext(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	called := false
 	client.solver = func(ctx context.Context, origin string) ([]*http.Cookie, error) {
 		called = true
@@ -116,7 +117,7 @@ func TestGetChallengeRejectsEmptySolverCookies(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer server.Close()
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	client.solver = func(context.Context, string) ([]*http.Cookie, error) { return nil, nil }
 	_, err := client.get(context.Background(), server.URL, true)
 	if err == nil || !strings.Contains(err.Error(), "no clearance cookies") {
@@ -134,7 +135,7 @@ func TestDisabledBrowserNeverSolvesChallenge(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer server.Close()
-	client := NewClientWithBaseURL(server.Client(), server.URL).WithBrowser(false)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL).WithBrowser(false)
 	client.solver = func(context.Context, string) ([]*http.Cookie, error) {
 		t.Fatal("disabled browser launched the challenge solver")
 		return nil, nil
@@ -170,7 +171,7 @@ func TestExtractKwikPackerAllowsMultilineAndRejectsHostileRadix(t *testing.T) {
 		_, _ = io.WriteString(w, "eval(function(p,a,c,k,e,d){\nreturn p\n}\n('0',63,1,'https://bad.test/stream.m3u8'.split('|'),0,{}))")
 	}))
 	defer server.Close()
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	if _, err := client.extractKwik(context.Background(), server.URL); err == nil {
 		t.Fatal("extractKwik() accepted a packed script with radix 63")
 	}
@@ -203,7 +204,7 @@ func TestExtractKwikM3U8(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	got, err := client.extractKwik(context.Background(), server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +235,7 @@ func TestEpisodesRejectsConflictsAndSkipsFractionalSpecials(t *testing.T) {
 				_, _ = io.WriteString(w, `{"current_page":1,"last_page":1,"data":`+test.data+`}`)
 			}))
 			defer server.Close()
-			episodes, err := NewClientWithBaseURL(server.Client(), server.URL).Episodes(t.Context(), provider.Anime{ID: "1:session"}, "sub")
+			episodes, err := NewClientWithBaseURL(providertest.LocalClient(server), server.URL).Episodes(t.Context(), provider.Anime{ID: "1:session"}, "sub")
 			if test.wantError {
 				if err == nil || !strings.Contains(err.Error(), "conflicting session") {
 					t.Fatalf("expected conflict, got %v", err)

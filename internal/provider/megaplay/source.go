@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"tarragon-anime/internal/provider/netguard"
 )
 
 var (
@@ -111,6 +113,9 @@ func ResolveSource(ctx context.Context, fetch Fetch, page []byte, embed, transla
 		resolved.Subtitle, err = ResourceURL(embed, file)
 		if err != nil {
 			return Source{}, err
+		}
+		if !netguard.SafeHandoff(resolved.Subtitle) {
+			return Source{}, netguard.ErrDestination
 		}
 	}
 	return resolved, nil

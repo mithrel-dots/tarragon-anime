@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestMALLookupRequiresExactPlayerIdentity(t *testing.T) {
@@ -34,7 +36,7 @@ func TestMALLookupRequiresExactPlayerIdentity(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			client := NewClientWithBaseURL(server.Client(), server.URL)
+			client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 			defer client.Close()
 			episode, err := client.LookupMALEpisode(t.Context(), 61967, 1, "sub")
 			if !test.want {
@@ -54,7 +56,7 @@ func TestMALLookupRejectsInvalidAndCancelledRequests(t *testing.T) {
 		requests.Add(1)
 	}))
 	defer server.Close()
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	defer client.Close()
 	for _, test := range []struct {
 		mal, number int

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestNormalizeTitle(t *testing.T) {
@@ -56,7 +57,7 @@ func graphQLServer(t *testing.T, response string) *httptest.Server {
 func TestSearchReadsMetadataNatively(t *testing.T) {
 	server := graphQLServer(t, `{"data":{"shows":{"edges":[
 		{"_id":"abc","name":"Sousou no Frieren","englishName":"Frieren","aniListId":"154587"}]}}}`)
-	client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")
+	client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://web.test")
 
 	got, err := client.Search(t.Context(), "frieren", "sub")
 	if err != nil {
@@ -115,7 +116,7 @@ func TestMatchChecksAniListIDsAcrossAliases(t *testing.T) {
 
 func TestEpisodesReadsMetadataNatively(t *testing.T) {
 	server := graphQLServer(t, `{"data":{"show":{"_id":"abc","availableEpisodesDetail":{"sub":["3","1","2","special"]}}}}`)
-	client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")
+	client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://web.test")
 
 	got, err := client.Episodes(t.Context(), Anime{ID: "abc"}, "sub")
 	if err != nil {
@@ -133,7 +134,7 @@ func TestEpisodesReadsMetadataNatively(t *testing.T) {
 
 func TestGraphQLSurfacesProviderErrors(t *testing.T) {
 	server := graphQLServer(t, `{"errors":[{"message":"show not found"}]}`)
-	client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")
+	client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://web.test")
 
 	_, err := client.Episodes(t.Context(), Anime{ID: "missing"}, "sub")
 	if err == nil {

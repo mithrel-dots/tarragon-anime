@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarragon-anime/internal/provider/netguard"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestProxyRelaysOnlyPublishedMediaWithPlaybackContext(t *testing.T) {
@@ -31,7 +34,7 @@ func TestProxyRelaysOnlyPublishedMediaWithPlaybackContext(t *testing.T) {
 		http.ServeContent(w, r, "segment.jpg", time.Time{}, bytes.NewReader(payload))
 	}))
 	defer upstream.Close()
-	client := upstream.Client()
+	client := providertest.LocalClient(upstream)
 	client.Jar, _ = cookiejar.New(nil)
 	origin, _ := url.Parse(upstream.URL)
 	client.Jar.SetCookies(origin, []*http.Cookie{{Name: "player", Value: "private"}})
@@ -90,9 +93,10 @@ func TestProxyBoundsEntriesAndClose(t *testing.T) {
 	}
 	defer proxy.Close()
 	playlists := map[string]string{"stream.m3u8": "playlist"}
+	resources := map[string]string{"segment.ts": proxy.baseURL + "/unknown"}
 	var first, last string
 	for i := 0; i <= maxProxyEntries; i++ {
-		last, err = proxy.Publish(t.Context(), playlists, nil, nil)
+		last, err = proxy.Publish(t.Context(), playlists, resources, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,6 +116,15 @@ func TestProxyBoundsEntriesAndClose(t *testing.T) {
 		if resp.StatusCode != test.status {
 			t.Fatalf("%s status=%d want=%d", test.url, resp.StatusCode, test.status)
 		}
+	}
+	resp, err := http.Get(strings.TrimSuffix(last, "stream.m3u8") + "segment.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusBadGateway || strings.TrimSpace(string(body)) != netguard.ErrDestination.Error() {
+		t.Fatalf("blocked relay status=%d body=%q err=%v", resp.StatusCode, body, err)
 	}
 	proxy.Close()
 	if _, err := http.Get(last); err == nil {

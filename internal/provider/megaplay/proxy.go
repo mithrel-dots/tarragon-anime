@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tarragon-anime/internal/provider/netguard"
 )
 
 const maxProxyEntries = 32
@@ -40,9 +43,9 @@ func StartProxy(client *http.Client) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	relay := *client
+	relay := netguard.NewClient(client)
 	relay.Jar = nil
-	p := &Proxy{client: &relay, baseURL: "http://" + listener.Addr().String(), entries: make(map[string]proxyEntry)}
+	p := &Proxy{client: relay, baseURL: "http://" + listener.Addr().String(), entries: make(map[string]proxyEntry)}
 	p.server = &http.Server{Handler: http.HandlerFunc(p.handle), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second}
 	go func() { _ = p.server.Serve(listener) }()
 	return p, nil
@@ -154,6 +157,8 @@ func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, hea
 		}
 		resp, err := p.client.Do(req)
 		switch {
+		case errors.Is(err, netguard.ErrDestination):
+			return nil, netguard.ErrDestination
 		case err != nil:
 			last = fmt.Errorf("media upstream unavailable")
 		case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent:

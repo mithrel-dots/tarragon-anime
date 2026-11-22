@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -330,6 +331,9 @@ func streamsFromCandidates(candidates []browser.Candidate, episode Episode, tran
 	var subtitle string
 	credentialsRejected := false
 	for _, candidate := range candidates {
+		if !netguard.SafeHandoff(candidate.URL) {
+			continue
+		}
 		class := classify(candidate, episode.ShowID, episode.Value, translation)
 		if class == mediaNone {
 			continue

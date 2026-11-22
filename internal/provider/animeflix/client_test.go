@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/providertest"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -279,7 +280,7 @@ func TestStreamsRejectsAPIFailureOversizeAndCancellation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, response) }))
 			defer server.Close()
-			_, err := NewClientWithEndpoints(server.Client(), server.URL, "https://origin.example").Streams(context.Background(), provider.Episode{ShowID: "s", Number: 1, Value: "e"}, "sub", "")
+			_, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://origin.example").Streams(context.Background(), provider.Episode{ShowID: "s", Number: 1, Value: "e"}, "sub", "")
 			if err == nil || !strings.Contains(err.Error(), "AnimeFlix") {
 				t.Fatalf("error = %v", err)
 			}

@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -44,16 +45,13 @@ func NewClient(httpClient *http.Client) *Client {
 }
 
 func NewClientWithEndpoints(httpClient *http.Client, api, origin string) *Client {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	if api == "" {
 		api = defaultAPI
 	}
 	if origin == "" {
 		origin = defaultOrigin
 	}
-	return &Client{http: httpClient, api: strings.TrimRight(api, "/"), origin: strings.TrimRight(origin, "/")}
+	return &Client{http: netguard.NewClient(httpClient), api: strings.TrimRight(api, "/"), origin: strings.TrimRight(origin, "/")}
 }
 
 func (c *Client) apiJSON(ctx context.Context, path string, out any) error {

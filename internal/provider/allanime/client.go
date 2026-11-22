@@ -15,6 +15,7 @@ import (
 
 	"tarragon-anime/internal/browser"
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -59,11 +60,8 @@ type Client struct {
 }
 
 func NewClient(httpClient *http.Client) *Client {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	return &Client{
-		http: httpClient, api: defaultAPI, origin: defaultOrigin, now: time.Now,
+		http: netguard.NewClient(httpClient), api: defaultAPI, origin: defaultOrigin, now: time.Now,
 		streamCache: make(map[string]streamEntry),
 	}
 }

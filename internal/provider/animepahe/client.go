@@ -20,6 +20,7 @@ import (
 	"github.com/go-rod/rod/lib/launcher"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -53,18 +54,15 @@ func NewClient(httpClient *http.Client) *Client {
 }
 
 func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
-	client := *httpClient
+	client := netguard.NewClient(httpClient)
 	if client.Jar == nil {
 		client.Jar, _ = cookiejar.New(nil)
 	}
 	return &Client{
-		http:           &client,
+		http:           client,
 		base:           strings.TrimRight(baseURL, "/"),
 		accessMu:       make(chan struct{}, 1),
 		solver:         func(ctx context.Context, origin string) ([]*http.Cookie, error) { return solveChallenge(ctx, origin) },
@@ -378,6 +376,9 @@ func (c *Client) extractKwik(ctx context.Context, link string) (string, error) {
 			continue
 		}
 		if streamURL := m3u8RE.FindString(unpackPacker(match[1], base, count, words)); streamURL != "" {
+			if !netguard.SafeHandoff(streamURL) {
+				return "", netguard.ErrDestination
+			}
 			return streamURL, nil
 		}
 	}

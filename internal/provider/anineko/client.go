@@ -18,6 +18,7 @@ import (
 
 	"tarragon-anime/internal/provider"
 	"tarragon-anime/internal/provider/megaplay"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -52,14 +53,11 @@ func NewClient(httpClient *http.Client) *Client {
 // NewClientWithBaseURL points the client at an alternate origin, which keeps
 // the metadata and page-scrape tests independent of the live site.
 func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
 	return &Client{
-		http: httpClient,
+		http: netguard.NewClient(httpClient),
 		base: strings.TrimRight(baseURL, "/"),
 	}
 }

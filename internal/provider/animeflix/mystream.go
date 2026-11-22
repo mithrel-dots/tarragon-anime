@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/netguard"
 )
 
 var (
@@ -278,8 +279,12 @@ func filterMaster(base, body, language, quality string) ([]byte, error) {
 		}
 	}
 	delete(chosen.attrs, "SUBTITLES")
+	chosenAudio := audio[attributeValue(chosen.attrs, "AUDIO")]
+	if !netguard.SafeHandoff(chosen.url) || !netguard.SafeHandoff(attributeValue(chosenAudio, "URI")) {
+		return nil, netguard.ErrDestination
+	}
 	lines := append([]string{"#EXTM3U"}, globals...)
-	lines = append(lines, "#EXT-X-MEDIA:"+encodeAttributes(audio[attributeValue(chosen.attrs, "AUDIO")]),
+	lines = append(lines, "#EXT-X-MEDIA:"+encodeAttributes(chosenAudio),
 		"#EXT-X-STREAM-INF:"+encodeAttributes(chosen.attrs), chosen.url, "")
 	return []byte(strings.Join(lines, "\n")), nil
 }

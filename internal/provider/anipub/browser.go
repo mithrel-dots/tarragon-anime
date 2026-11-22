@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/streamlog"
 )
 
@@ -145,7 +146,7 @@ func streamsFromCandidates(candidates []browser.Candidate) ([]Stream, error) {
 		}
 		switch classify(candidate) {
 		case mediaSubtitle:
-			if subtitle == "" {
+			if subtitle == "" && netguard.SafeHandoff(candidate.URL) {
 				subtitle = candidate.URL
 			}
 		case mediaPlaylist:

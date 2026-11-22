@@ -19,6 +19,7 @@ import (
 
 	"tarragon-anime/internal/provider/megaplay"
 	"tarragon-anime/internal/provider/megaplay/megaplaytest"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 var segmentPayload = bytes.Repeat([]byte{0x47}, 188*2)
@@ -436,7 +437,7 @@ func TestMatchTriesTheNextAliasAfterAnEmptySearch(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.Client(), server.URL)
+	client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 	got, err := client.Match(t.Context(), 456, []string{"missing alias", "Found & Show"}, "sub")
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
@@ -456,7 +457,7 @@ func TestMatchRejectsAmbiguousAndFailedSearches(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, test.body)
 		}))
-		client := NewClientWithBaseURL(server.Client(), server.URL)
+		client := NewClientWithBaseURL(providertest.LocalClient(server), server.URL)
 		_, err := client.Match(t.Context(), 1, []string{"Show"}, "sub")
 		server.Close()
 		if err == nil || !strings.Contains(err.Error(), test.want) {

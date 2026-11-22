@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"tarragon-anime/internal/provider"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestMatchPaginatesEscapesAndValidatesInfo(t *testing.T) {
@@ -28,7 +29,7 @@ func TestMatchPaginatesEscapesAndValidatesInfo(t *testing.T) {
 	}))
 	defer server.Close()
 
-	got, err := NewClientWithEndpoints(server.Client(), server.URL, "https://origin.example").Match(context.Background(), 7, []string{"My Show/Part"}, "sub")
+	got, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "https://origin.example").Match(context.Background(), 7, []string{"My Show/Part"}, "sub")
 	if err != nil || got.ID != "slug" || got.AniListID != 7 {
 		t.Fatalf("Match() = %#v, %v", got, err)
 	}
@@ -58,7 +59,7 @@ func TestMatchRejectsAmbiguousAndUnvalidatedCandidates(t *testing.T) {
 				w.Write([]byte(`{"success":true,"data":` + testCase.info + `}`))
 			}))
 			defer server.Close()
-			_, err := NewClientWithEndpoints(server.Client(), server.URL, "").Match(context.Background(), 1, []string{"Naruto"}, "sub")
+			_, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "").Match(context.Background(), 1, []string{"Naruto"}, "sub")
 			if err == nil || !strings.Contains(err.Error(), testCase.want) {
 				t.Fatalf("error = %v, want %q", err, testCase.want)
 			}
@@ -91,7 +92,7 @@ func TestEpisodesDeduplicatesSortsAndRejectsConflictingNumbers(t *testing.T) {
 		w.Write([]byte(`{"success":true,"data":{"infoX":[{"name":"Show"}],"episodetown":[{"season":"1","episode":"2","epId":"two"},{"season":"1","episode":"1","epId":"one"},{"season":"2","episode":"2","epId":"two"},{"season":"special","episode":"x","epId":"special"}]}}`))
 	}))
 	defer server.Close()
-	got, err := NewClientWithEndpoints(server.Client(), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "dub")
+	got, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "dub")
 	if err != nil || len(got) != 2 || got[0].Number != 1 || got[1].Value != "two" {
 		t.Fatalf("Episodes() = %#v, %v", got, err)
 	}
@@ -103,7 +104,7 @@ func TestEpisodesRejectsResetSeasonNumberCollision(t *testing.T) {
 		w.Write([]byte(`{"success":true,"data":{"infoX":[{"name":"Show"}],"episodetown":[{"season":"1","episode":"1","epId":"s1e1"},{"season":"2","episode":"1","epId":"s2e1"}]}}`))
 	}))
 	defer server.Close()
-	_, err := NewClientWithEndpoints(server.Client(), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "sub")
+	_, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "sub")
 	if err == nil || !strings.Contains(err.Error(), "conflicting epIds") {
 		t.Fatalf("error = %v, want reset-season collision rejection", err)
 	}
@@ -115,7 +116,7 @@ func TestEpisodesRejectsNoValidEpisodes(t *testing.T) {
 		w.Write([]byte(`{"success":true,"data":{"infoX":[{"name":"Show"}],"episodetown":[{"season":"special","episode":"0","epId":"special"},{"season":"special","episode":"x","epId":"bad"},{"season":"special","episode":"1","epId":""}]}}`))
 	}))
 	defer server.Close()
-	_, err := NewClientWithEndpoints(server.Client(), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "sub")
+	_, err := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "").Episodes(context.Background(), provider.Anime{ID: "show"}, "sub")
 	if err == nil || !strings.Contains(err.Error(), "no valid episodes") {
 		t.Fatalf("error = %v, want no-valid-episodes rejection", err)
 	}
@@ -136,7 +137,7 @@ func TestMatchRetriesPunctuationSensitiveSearch(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client := NewClientWithEndpoints(server.Client(), server.URL, "")
+	client := NewClientWithEndpoints(providertest.LocalClient(server), server.URL, "")
 	if _, err := client.Match(t.Context(), 1735, []string{"Naruto: Shippuden"}, "sub"); err != nil {
 		t.Fatal(err)
 	}
