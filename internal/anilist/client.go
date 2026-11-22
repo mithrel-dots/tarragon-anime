@@ -195,12 +195,21 @@ func (c *Client) SaveProgress(ctx context.Context, mediaID, progress int, status
 	const gql = `mutation ($mediaId: Int!, $progress: Int!, $status: MediaListStatus) { SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status) { id status progress } }`
 	variables := map[string]any{"mediaId": mediaID, "progress": progress, "status": status}
 	var response struct {
-		Entry ListEntry `json:"SaveMediaListEntry"`
+		Entry *struct {
+			ID       int
+			Status   string
+			Progress *int
+		} `json:"SaveMediaListEntry"`
 	}
 	if err := c.do(ctx, gql, variables, &response); err != nil {
 		return ListEntry{}, fmt.Errorf("save AniList progress for media %d: %w", mediaID, err)
 	}
-	return response.Entry, nil
+	entry := response.Entry
+	if entry == nil || entry.ID <= 0 || entry.Progress == nil || *entry.Progress < 0 ||
+		*entry.Progress != progress || entry.Status == "" || (status != "" && entry.Status != status) {
+		return ListEntry{}, fmt.Errorf("save AniList progress for media %d: mutation did not confirm requested progress and status", mediaID)
+	}
+	return ListEntry{ID: entry.ID, Status: entry.Status, Progress: *entry.Progress}, nil
 }
 
 func (c *Client) List(ctx context.Context, userID int, status string) ([]ListItem, error) {

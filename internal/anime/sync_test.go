@@ -244,7 +244,7 @@ func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
 			data = `{"Media":{"mediaListEntry":null}}`
 		default:
 			progress = append(progress, request.Variables.Progress)
-			data = `{"SaveMediaListEntry":{"progress":4,"status":"CURRENT"}}`
+			data = `{"SaveMediaListEntry":{"id":9,"progress":4,"status":"CURRENT"}}`
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":` + data + `}`))}, nil
 	})}
@@ -306,6 +306,64 @@ func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
 	items, err := state.PendingSyncs(t.Context(), credential, 1, 10, true)
 	if err != nil || len(items) != 0 {
 		t.Fatalf("pending after successful retry = %v, %v", items, err)
+	}
+}
+
+func TestSyncRetriesUntilAniListConfirmsProgress(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "anime.db")
+	responses := []string{
+		`{"SaveMediaListEntry":null}`,
+		`{}`,
+		`{"SaveMediaListEntry":{"status":"CURRENT","progress":4}}`,
+		`{"SaveMediaListEntry":{"id":9,"status":"CURRENT"}}`,
+		`{"SaveMediaListEntry":{"id":9,"status":"CURRENT","progress":2}}`,
+		`{"SaveMediaListEntry":{"id":9,"status":"COMPLETED","progress":4}}`,
+		`{"SaveMediaListEntry":{"id":9,"status":"CURRENT","progress":4}}`,
+	}
+	for i, mutationResponse := range responses {
+		state := openSyncState(t, path)
+		httpClient := &http.Client{Transport: raceHTTPTransport(func(r *http.Request) (*http.Response, error) {
+			var request struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				return nil, err
+			}
+			data := mutationResponse
+			switch {
+			case strings.Contains(request.Query, "Viewer"):
+				data = `{"Viewer":{"id":1,"name":"first"}}`
+			case strings.Contains(request.Query, "mediaListEntry"):
+				data = `{"Media":{"mediaListEntry":null}}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":` + data + `}`))}, nil
+		})}
+		client := anilist.NewAuthenticatedClient(httpClient, func() (string, error) { return "first-token", nil })
+		_, credential, err := client.Pin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := state.EnqueueSync(ctx, credential, 154587, 4); err != nil {
+				t.Fatal(err)
+			}
+		}
+		service := newSyncService(t, state, client, DefaultConfig())
+		service.FlushSync(ctx)
+		service.Close()
+		items, err := state.PendingSyncs(ctx, credential, 1, 10, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == len(responses)-1 {
+			if len(items) != 0 {
+				t.Fatalf("confirmed mutation left pending items: %#v", items)
+			}
+		} else if len(items) != 1 || items[0].Episode != 4 || items[0].Attempts != i+1 {
+			t.Fatalf("response %s changed the pending intent: %#v", mutationResponse, items)
+		}
+		if err := state.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
