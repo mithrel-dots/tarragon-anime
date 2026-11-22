@@ -216,6 +216,7 @@ type memoryState struct {
 	progress map[[2]int]store.Progress
 	media    map[int]store.MediaInfo
 	queue    []queuedSync
+	syncLock chan struct{}
 	nextID   int64
 	failures []string
 	enqueue  error
@@ -231,6 +232,7 @@ func newMemoryState() *memoryState {
 		mappings: make(map[int]map[string]string),
 		progress: make(map[[2]int]store.Progress),
 		media:    make(map[int]store.MediaInfo),
+		syncLock: make(chan struct{}, 1),
 	}
 }
 
@@ -304,21 +306,32 @@ func (s *memoryState) EnqueueSync(_ context.Context, credential string, mediaID,
 	if s.enqueue != nil {
 		return s.enqueue
 	}
+	peak := episode
 	for i, item := range s.queue {
 		if item.credential == credential && item.MediaID == mediaID {
+			peak = max(peak, item.PeakEpisode)
 			s.queue = append(s.queue[:i], s.queue[i+1:]...)
 			break
 		}
 	}
 	s.nextID++
 	s.queue = append(s.queue, queuedSync{
-		SyncItem:   store.SyncItem{ID: s.nextID, MediaID: mediaID, Episode: episode},
+		SyncItem:   store.SyncItem{ID: s.nextID, MediaID: mediaID, Episode: episode, PeakEpisode: peak},
 		credential: credential,
 	})
 	return nil
 }
 
-func (s *memoryState) PendingSyncs(_ context.Context, credential string, _ int) ([]store.SyncItem, error) {
+func (s *memoryState) LockSync(ctx context.Context) (func(), error) {
+	select {
+	case s.syncLock <- struct{}{}:
+		return func() { <-s.syncLock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *memoryState) PendingSyncs(_ context.Context, credential string, _, _ int) ([]store.SyncItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var items []store.SyncItem
@@ -330,12 +343,12 @@ func (s *memoryState) PendingSyncs(_ context.Context, credential string, _ int) 
 	return items, nil
 }
 
-func (s *memoryState) DeleteSync(_ context.Context, id int64) error {
+func (s *memoryState) CompleteSync(_ context.Context, _ int, completed store.SyncItem) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	remaining := s.queue[:0]
 	for _, item := range s.queue {
-		if item.ID != id {
+		if item.ID != completed.ID {
 			remaining = append(remaining, item)
 		}
 	}

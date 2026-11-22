@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -82,7 +83,7 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.EnqueueSync(t.Context(), "first", 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	items, err := state.PendingSyncs(t.Context(), "first", 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,17 +93,17 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.RecordSyncFailure(t.Context(), items[0].ID, "offline"); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), "first", 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 1 || items[0].Attempts != 1 {
 		t.Fatalf("PendingSyncs() after failure = %#v", items)
 	}
-	if err := state.DeleteSync(t.Context(), items[0].ID); err != nil {
+	if err := state.CompleteSync(t.Context(), 1, items[0]); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), "first", 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func TestSyncQueueReplacesIntentByCredentialAndTitle(t *testing.T) {
 	if err := state.EnqueueSync(ctx, "first", 1, 8); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := state.PendingSyncs(ctx, "first", 10)
+	stale, err := state.PendingSyncs(ctx, "first", 1, 10)
 	if err != nil || len(stale) != 1 {
 		t.Fatalf("initial intent = %#v, %v", stale, err)
 	}
@@ -139,13 +140,17 @@ func TestSyncQueueReplacesIntentByCredentialAndTitle(t *testing.T) {
 	if err := state.RecordSyncFailure(ctx, stale[0].ID, "stale failure"); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.DeleteSync(ctx, stale[0].ID); err != nil {
+	if err := state.CompleteSync(ctx, 1, stale[0]); err != nil {
 		t.Fatal(err)
 	}
-	for credential, episode := range map[string]int{"first": 3, "second": 9} {
-		items, err := state.PendingSyncs(ctx, credential, 10)
-		if err != nil || len(items) != 1 || items[0].Episode != episode || items[0].Attempts != 0 || items[0].ID == stale[0].ID {
-			t.Fatalf("pending for %s = %#v, %v; want fresh intent for episode %d", credential, items, err, episode)
+	for _, test := range []struct {
+		credential string
+		viewer     int
+		episode    int
+	}{{"first", 1, 3}, {"second", 2, 9}} {
+		items, err := state.PendingSyncs(ctx, test.credential, test.viewer, 10)
+		if err != nil || len(items) != 1 || items[0].Episode != test.episode || items[0].PeakEpisode != test.episode || items[0].Attempts != 0 || items[0].ID == stale[0].ID {
+			t.Fatalf("pending for %s = %#v, %v; want fresh intent for episode %d", test.credential, items, err, test.episode)
 		}
 	}
 }
@@ -348,7 +353,7 @@ func TestMigrateDeployedV2PreservesData(t *testing.T) {
 	if len(entries) != 1 || entries[0].Title != "Migrated" || entries[0].Episode != 7 {
 		t.Fatalf("ResumeEntries() = %#v", entries)
 	}
-	items, err := state.PendingSyncs(t.Context(), "first", 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,6 +466,76 @@ func TestMigrateV4IndexesLatestProgressPerTitle(t *testing.T) {
 	}
 }
 
+func TestConcurrentOpenMigratesSharedDatabase(t *testing.T) {
+	for _, version := range []int{0, 4} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "anime.db")
+			if version != 0 {
+				db := createLegacyDatabase(t, path, version)
+				mustExec(t, db, `PRAGMA journal_mode = WAL`)
+				mustExec(t, db, `INSERT INTO media (anilist_id, title, updated_at) VALUES (25, 'Original', 100)`)
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			start := make(chan struct{})
+			var workers sync.WaitGroup
+			for range 12 {
+				workers.Go(func() {
+					<-start
+					state, err := Open(path)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer state.Close()
+					var got int
+					if err := state.db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&got); err != nil || got != schemaVersion {
+						t.Errorf("user_version = %d, %v; want %d", got, err, schemaVersion)
+					}
+					if version != 0 {
+						media, found, err := state.CachedMedia(t.Context(), 25)
+						if err != nil || !found || media.Title != "Original" {
+							t.Errorf("migrated media = %#v, %v, %v", media, found, err)
+						}
+					}
+				})
+			}
+			close(start)
+			workers.Wait()
+		})
+	}
+}
+
+func TestMigrateV6PreservesPendingIntentsAndSequence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "anime.db")
+	db := createLegacyDatabase(t, path, 6)
+	mustExec(t, db, `INSERT INTO sync_queue (id, credential, anilist_id, episode, attempts, updated_at)
+		VALUES (2, 'first', 10, 8, 3, 200), (20, 'first', 11, 9, 0, 300)`)
+	mustExec(t, db, `DELETE FROM sync_queue WHERE id = 20`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	ctx := t.Context()
+	items, err := state.PendingSyncs(ctx, "first", 1, 10)
+	if err != nil || len(items) != 1 || items[0] != (SyncItem{ID: 2, MediaID: 10, Episode: 8, PeakEpisode: 8, Attempts: 3}) {
+		t.Fatalf("migrated intents = %#v, %v", items, err)
+	}
+	if err := state.EnqueueSync(ctx, "first", 10, 3); err != nil {
+		t.Fatal(err)
+	}
+	items, err = state.PendingSyncs(ctx, "first", 1, 10)
+	if err != nil || len(items) != 1 || items[0].ID <= 20 || items[0].Episode != 3 || items[0].PeakEpisode != 8 {
+		t.Fatalf("new intent after migration = %#v, %v", items, err)
+	}
+}
+
 func TestMigratePopulatedUnversionedDatabase(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run("v"+strconv.Itoa(version), func(t *testing.T) {
@@ -508,7 +583,7 @@ func TestMigratePopulatedUnversionedDatabase(t *testing.T) {
 				if len(entries) != 1 || entries[0].Title != "Unversioned" || entries[0].Episode != 3 {
 					t.Fatalf("ResumeEntries() = %#v", entries)
 				}
-				items, err := state.PendingSyncs(t.Context(), "first", 10)
+				items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -716,6 +791,24 @@ func createLegacyDatabase(t *testing.T, path string, version int) *sql.DB {
 	}
 	if version >= 4 {
 		statements = append(statements, `ALTER TABLE media ADD COLUMN aired_episodes INTEGER NOT NULL DEFAULT -1`)
+	}
+	if version >= 5 {
+		statements = append(statements, `CREATE INDEX watch_progress_media_write_seq ON watch_progress(anilist_id, write_seq DESC)`)
+	}
+	if version >= 6 {
+		statements = append(statements,
+			`ALTER TABLE sync_queue RENAME TO unowned_sync_queue`,
+			`CREATE TABLE sync_queue (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				credential TEXT NOT NULL CHECK (credential <> ''),
+				anilist_id INTEGER NOT NULL,
+				episode INTEGER NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (credential, anilist_id)
+			)`,
+		)
 	}
 	for _, statement := range statements {
 		mustExec(t, db, statement)

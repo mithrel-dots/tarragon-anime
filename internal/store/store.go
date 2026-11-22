@@ -5,20 +5,27 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	syncPath string
 }
 
-const schemaVersion = 6
+const (
+	schemaVersion = 7
+	busyTimeout   = 5 * time.Second
+)
 
 type columnShape struct {
 	name         string
@@ -88,10 +95,11 @@ type ResumeEntry struct {
 }
 
 type SyncItem struct {
-	ID       int64
-	MediaID  int
-	Episode  int
-	Attempts int
+	ID          int64
+	MediaID     int
+	Episode     int
+	PeakEpisode int
+	Attempts    int
 }
 
 func StatePath() (string, error) {
@@ -107,10 +115,15 @@ func StatePath() (string, error) {
 }
 
 func Open(path string) (*Store, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve SQLite path: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("_busy_timeout=%d&_txlock=immediate", busyTimeout.Milliseconds())}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite: %w", err)
 	}
@@ -124,6 +137,12 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("secure SQLite database: %w", err)
 	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("resolve SQLite sync lock path: %w", err)
+	}
+	store.syncPath = resolved + ".sync.lock"
 	return store, nil
 }
 
@@ -344,7 +363,7 @@ func (s *Store) ResumeEntries(ctx context.Context, limit int) ([]ResumeEntry, er
 }
 
 func (s *Store) EnqueueSync(ctx context.Context, credential string, mediaID, episode int) error {
-	// Replacement creates a fresh ID so in-flight acknowledgements cannot touch it.
+	// Retain each pending episode's own intent ID so a viewer's completion can retire older peaks.
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO sync_queue (credential, anilist_id, episode, updated_at)
 		VALUES (?, ?, ?, ?)`,
@@ -356,10 +375,72 @@ func (s *Store) EnqueueSync(ctx context.Context, credential string, mediaID, epi
 	return nil
 }
 
-func (s *Store) PendingSyncs(ctx context.Context, credential string, limit int) ([]SyncItem, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, anilist_id, episode, attempts
-		FROM sync_queue WHERE credential = ? ORDER BY updated_at, id LIMIT ?`, credential, limit)
+// LockSync serializes network sync without holding a SQLite transaction during requests.
+func (s *Store) LockSync(ctx context.Context) (func(), error) {
+	file, err := os.OpenFile(s.syncPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open AniList sync lock: %w", err)
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = file.Close() }, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+			_ = file.Close()
+			return nil, fmt.Errorf("lock AniList sync: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	_ = file.Close()
+	return nil, ctx.Err()
+}
+
+// PendingSyncs binds the credential to the verified viewer and selects intents under LockSync.
+func (s *Store) PendingSyncs(ctx context.Context, credential string, viewerID, limit int) ([]SyncItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin AniList viewer sync: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO sync_viewers (credential, viewer_id) VALUES (?, ?)
+		ON CONFLICT(credential) DO UPDATE SET viewer_id = excluded.viewer_id
+		WHERE sync_viewers.viewer_id = excluded.viewer_id`, credential, viewerID)
+	if err != nil {
+		return nil, fmt.Errorf("bind AniList credential: %w", err)
+	}
+	matches, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("check AniList credential binding: %w", err)
+	}
+	if matches == 0 {
+		return nil, fmt.Errorf("AniList credential was previously verified for a different viewer")
+	}
+	_, err = tx.ExecContext(ctx, `
+		DELETE FROM sync_queue AS q WHERE credential = ? AND q.id <= (
+			SELECT c.intent_id FROM sync_completions AS c
+			WHERE c.viewer_id = ? AND c.anilist_id = q.anilist_id
+		)`, credential, viewerID)
+	if err != nil {
+		return nil, fmt.Errorf("retire superseded AniList intents: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, `
+		WITH pending AS (
+			SELECT q.id, q.anilist_id, q.episode, q.attempts, q.updated_at,
+			       MAX(q.episode) OVER (PARTITION BY q.anilist_id) AS peak,
+			       ROW_NUMBER() OVER (PARTITION BY q.anilist_id ORDER BY q.id DESC) AS recency
+			FROM sync_viewers AS v JOIN sync_queue AS q ON v.credential = q.credential
+			LEFT JOIN sync_completions AS c ON c.viewer_id = v.viewer_id AND c.anilist_id = q.anilist_id
+			WHERE v.viewer_id = ? AND q.id > COALESCE(c.intent_id, 0)
+		)
+		SELECT id, anilist_id, episode, peak, attempts FROM pending
+		WHERE recency = 1 ORDER BY updated_at, id LIMIT ?`, viewerID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query AniList sync queue: %w", err)
 	}
@@ -367,7 +448,7 @@ func (s *Store) PendingSyncs(ctx context.Context, credential string, limit int) 
 	var items []SyncItem
 	for rows.Next() {
 		var item SyncItem
-		if err := rows.Scan(&item.ID, &item.MediaID, &item.Episode, &item.Attempts); err != nil {
+		if err := rows.Scan(&item.ID, &item.MediaID, &item.Episode, &item.PeakEpisode, &item.Attempts); err != nil {
 			return nil, fmt.Errorf("scan AniList sync item: %w", err)
 		}
 		items = append(items, item)
@@ -375,12 +456,35 @@ func (s *Store) PendingSyncs(ctx context.Context, credential string, limit int) 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read AniList sync queue: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit AniList viewer sync: %w", err)
+	}
 	return items, nil
 }
 
-func (s *Store) DeleteSync(ctx context.Context, id int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM sync_queue WHERE id = ?`, id); err != nil {
-		return fmt.Errorf("delete AniList sync item: %w", err)
+func (s *Store) CompleteSync(ctx context.Context, viewerID int, item SyncItem) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin AniList sync completion: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sync_completions (viewer_id, anilist_id, intent_id) VALUES (?, ?, ?)
+		ON CONFLICT(viewer_id, anilist_id) DO UPDATE
+		SET intent_id = MAX(sync_completions.intent_id, excluded.intent_id)`,
+		viewerID, item.MediaID, item.ID,
+	); err != nil {
+		return fmt.Errorf("record AniList sync completion: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM sync_queue WHERE anilist_id = ? AND id <= ?
+			AND credential IN (SELECT credential FROM sync_viewers WHERE viewer_id = ?)`,
+		item.MediaID, item.ID, viewerID,
+	); err != nil {
+		return fmt.Errorf("retire completed AniList sync intents: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit AniList sync completion: %w", err)
 	}
 	return nil
 }
@@ -397,12 +501,10 @@ func (s *Store) RecordSyncFailure(ctx context.Context, id int64, reason string) 
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+	if err := s.enableWAL(ctx); err != nil {
 		return fmt.Errorf("enable SQLite WAL: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
-		return fmt.Errorf("set SQLite busy timeout: %w", err)
-	}
+	// The connection uses BEGIN IMMEDIATE so user_version is read after acquiring the writer lock.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration: %w", err)
@@ -514,6 +616,39 @@ func (s *Store) migrate(ctx context.Context) error {
 					UNIQUE (credential, anilist_id)
 				)`,
 			}
+		case 7:
+			statements = []string{
+				`ALTER TABLE sync_queue RENAME TO sync_queue_v6`,
+				`CREATE TABLE sync_queue (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					credential TEXT NOT NULL CHECK (credential <> ''),
+					anilist_id INTEGER NOT NULL,
+					episode INTEGER NOT NULL,
+					attempts INTEGER NOT NULL DEFAULT 0,
+					last_error TEXT NOT NULL DEFAULT '',
+					updated_at INTEGER NOT NULL,
+					UNIQUE (credential, anilist_id, episode)
+				)`,
+				`INSERT INTO sync_queue SELECT * FROM sync_queue_v6`,
+				`UPDATE sqlite_sequence SET seq = (
+					SELECT MAX(seq) FROM sqlite_sequence WHERE name IN ('sync_queue', 'sync_queue_v6')
+				) WHERE name = 'sync_queue'`,
+				`INSERT INTO sqlite_sequence (name, seq)
+					SELECT 'sync_queue', seq FROM sqlite_sequence WHERE name = 'sync_queue_v6'
+					AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'sync_queue')`,
+				`DROP TABLE sync_queue_v6`,
+				`CREATE TABLE sync_viewers (
+					credential TEXT NOT NULL PRIMARY KEY CHECK (credential <> ''),
+					viewer_id INTEGER NOT NULL CHECK (viewer_id > 0)
+				)`,
+				`CREATE INDEX sync_viewers_by_id ON sync_viewers(viewer_id)`,
+				`CREATE TABLE sync_completions (
+					viewer_id INTEGER NOT NULL,
+					anilist_id INTEGER NOT NULL,
+					intent_id INTEGER NOT NULL,
+					PRIMARY KEY (viewer_id, anilist_id)
+				)`,
+			}
 		default:
 			return fmt.Errorf("no migration for SQLite schema version %d", target)
 		}
@@ -531,6 +666,26 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("commit migration: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) enableWAL(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, busyTimeout)
+	defer cancel()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := s.db.ExecContext(ctx, `PRAGMA journal_mode = WAL`)
+		var sqliteErr *sqlite.Error
+		// SQLite can skip its busy handler while two openers switch journal mode.
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-ticker.C:
+		}
+	}
 }
 
 func inferUnversionedSchema(ctx context.Context, tx *sql.Tx) (int, error) {

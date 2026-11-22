@@ -236,7 +236,7 @@ func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
 		switch {
 		case strings.Contains(request.Query, "Viewer"):
 			data = `{"Viewer":` + viewerResponse + `}`
-			if viewerResponse != `null` {
+			if strings.Contains(viewerResponse, `"id":1`) {
 				currentToken = "second-token"
 			}
 		case strings.Contains(request.Query, "mediaListEntry"):
@@ -277,35 +277,257 @@ func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
 
 	headers = nil
 	currentToken = "second-token"
+	offline = false
+	viewerResponse = `{"id":2,"name":"second"}`
 	service.FlushSync(t.Context())
-	if len(headers) != 0 {
+	if !slices.Equal(headers, []string{"Bearer second-token"}) || len(progress) != 0 {
 		t.Fatalf("another account attempted sync for the offline intent: %v", headers)
 	}
+	headers = nil
 	currentToken = "first-token"
+	offline = true
 	service.FlushSync(t.Context())
 	if !slices.Equal(headers, []string{"Bearer first-token"}) || len(progress) != 0 {
 		t.Fatalf("offline retry: headers=%v progress=%v", headers, progress)
 	}
 	offline = false
+	viewerResponse = `null`
 	headers = nil
 	service.FlushSync(t.Context())
 	if !slices.Equal(headers, []string{"Bearer first-token"}) || len(progress) != 0 {
 		t.Fatalf("unverified viewer attempted progress sync: headers=%v progress=%v", headers, progress)
 	}
-	items, err := state.PendingSyncs(t.Context(), credential, 10)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("offline intent after restart = %v, %v", items, err)
-	}
-
 	headers = nil
 	viewerResponse = `{"id":1,"name":"first"}`
 	service.FlushSync(t.Context())
 	if !slices.Equal(headers, []string{"Bearer first-token", "Bearer first-token", "Bearer first-token"}) || !slices.Equal(progress, []int{4}) {
 		t.Fatalf("credential changed between Viewer, read, and write: headers=%v progress=%v", headers, progress)
 	}
-	items, err = state.PendingSyncs(t.Context(), credential, 10)
+	items, err := state.PendingSyncs(t.Context(), credential, 1, 10)
 	if err != nil || len(items) != 0 {
 		t.Fatalf("pending after successful retry = %v, %v", items, err)
+	}
+}
+
+type scriptedSync struct {
+	*fakeSync
+	credential string
+	viewerErr  error
+	read       func(context.Context) (anilist.ListEntry, bool, error)
+	write      func(int) error
+}
+
+func (s *scriptedSync) Pin() (anilist.Authenticated, string, error) {
+	return s, s.credential, nil
+}
+
+func (s *scriptedSync) Viewer(ctx context.Context) (anilist.Viewer, error) {
+	if s.viewerErr != nil {
+		return anilist.Viewer{}, s.viewerErr
+	}
+	return s.fakeSync.Viewer(ctx)
+}
+
+func (s *scriptedSync) ListEntry(ctx context.Context, _ int) (anilist.ListEntry, bool, error) {
+	return s.read(ctx)
+}
+
+func (s *scriptedSync) SaveProgress(_ context.Context, _ int, progress int, status string) (anilist.ListEntry, error) {
+	return anilist.ListEntry{Progress: progress, Status: status}, s.write(progress)
+}
+
+func openSyncState(t *testing.T, path string) *store.Store {
+	t.Helper()
+	state, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	return state
+}
+
+func TestSyncOrdersSameViewerAcrossCredentialsAndRestart(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		name := "unverified first credential"
+		if verified {
+			name = "verified first credential"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "anime.db")
+			firstState := openSyncState(t, path)
+			secondState := openSyncState(t, path)
+			config := DefaultConfig()
+			config.Sync.Conflict = "local"
+			var progress []int
+			var reads int
+			remote := 0
+			read := func(context.Context) (anilist.ListEntry, bool, error) {
+				reads++
+				return anilist.ListEntry{Progress: remote}, remote > 0, nil
+			}
+			write := func(episode int) error {
+				progress = append(progress, episode)
+				remote = episode
+				return nil
+			}
+			offline := errors.New("network unreachable")
+			first := &scriptedSync{fakeSync: &fakeSync{}, credential: "first", write: write}
+			if verified {
+				first.read = func(context.Context) (anilist.ListEntry, bool, error) {
+					return anilist.ListEntry{}, false, offline
+				}
+			} else {
+				first.viewerErr = offline
+			}
+			second := &scriptedSync{fakeSync: &fakeSync{}, credential: "second", read: read, write: write}
+			service := newSyncService(t, firstState, first, config)
+			if err := firstState.EnqueueSync(ctx, first.credential, 154587, 4); err != nil {
+				t.Fatal(err)
+			}
+			service.FlushSync(ctx)
+			service.Close()
+			if err := secondState.EnqueueSync(ctx, second.credential, 154587, 7); err != nil {
+				t.Fatal(err)
+			}
+			service = newSyncService(t, secondState, second, config)
+			service.FlushSync(ctx)
+			service.Close()
+			for _, state := range []*store.Store{firstState, secondState} {
+				if err := state.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			first.viewerErr = nil
+			first.read = read
+			reopened := openSyncState(t, path)
+			service = newSyncService(t, reopened, first, config)
+			defer service.Close()
+			service.FlushSync(ctx)
+			if !slices.Equal(progress, []int{7}) || reads != 1 {
+				t.Fatalf("older intent replayed after credential rotation: progress=%v reads=%d", progress, reads)
+			}
+			if err := reopened.EnqueueSync(ctx, first.credential, 154587, 3); err != nil {
+				t.Fatal(err)
+			}
+			service.FlushSync(ctx)
+			if !slices.Equal(progress, []int{7, 3}) {
+				t.Fatalf("latest local decrease lost: progress=%v", progress)
+			}
+		})
+	}
+}
+
+func TestHighestSyncPreservesOfflinePeakAfterRewatch(t *testing.T) {
+	state := openSyncState(t, filepath.Join(t.TempDir(), "anime.db"))
+	syncer := &fakeSync{fail: errors.New("network unreachable")}
+	service := newSyncService(t, state, syncer, DefaultConfig())
+	defer service.Close()
+	ctx := t.Context()
+	const mediaID = 154587
+	if err := state.EnqueueSync(ctx, testCredential, mediaID, 8); err != nil {
+		t.Fatal(err)
+	}
+	service.FlushSync(ctx)
+	if err := state.EnqueueSync(ctx, testCredential, mediaID, 3); err != nil {
+		t.Fatal(err)
+	}
+	watched := store.Progress{MediaID: mediaID, Episode: 3, Position: 37}
+	if err := state.SaveProgress(ctx, watched); err != nil {
+		t.Fatal(err)
+	}
+	syncer.fail = nil
+	service.FlushSync(ctx)
+	if got := syncer.savedProgress(); !slices.Equal(got, []int{8}) {
+		t.Fatalf("synced progress after rewatch = %v, want episode 8", got)
+	}
+	if got, found, err := state.MediaProgress(ctx, mediaID); err != nil || !found || got != watched {
+		t.Fatalf("local progress = %#v, %v, %v; want %#v", got, found, err, watched)
+	}
+}
+
+func TestSyncSerializesDrainAcrossIndependentStores(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "anime.db")
+	firstState, secondState := openSyncState(t, path), openSyncState(t, path)
+	ctx := t.Context()
+	const mediaID = 154587
+	oldRead := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var mu sync.Mutex
+	var writes []int
+	remote := 0
+	read := func(context.Context) (anilist.ListEntry, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return anilist.ListEntry{Progress: remote}, remote > 0, nil
+	}
+	write := func(episode int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		writes = append(writes, episode)
+		remote = episode
+		return nil
+	}
+	first := &scriptedSync{
+		fakeSync:   &fakeSync{},
+		credential: testCredential,
+		read: func(ctx context.Context) (anilist.ListEntry, bool, error) {
+			entry, found, err := read(ctx)
+			close(oldRead)
+			<-release
+			return entry, found, err
+		},
+		write: write,
+	}
+	second := &scriptedSync{fakeSync: &fakeSync{}, credential: testCredential, read: read, write: write}
+	older := newSyncService(t, firstState, first, DefaultConfig())
+	newer := newSyncService(t, secondState, second, DefaultConfig())
+	defer older.Close()
+	defer newer.Close()
+	if err := firstState.EnqueueSync(ctx, testCredential, mediaID, 4); err != nil {
+		t.Fatal(err)
+	}
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		older.FlushSync(ctx)
+	}()
+	select {
+	case <-oldRead:
+	case <-time.After(time.Second):
+		t.Fatal("older drain did not reach the remote read")
+	}
+
+	writeCtx, cancelWrite := context.WithTimeout(ctx, time.Second)
+	defer cancelWrite()
+	watched := store.Progress{MediaID: mediaID, Episode: 7, Position: 31}
+	if err := secondState.SaveProgress(writeCtx, watched); err != nil {
+		t.Fatalf("playback progress blocked by network drain: %v", err)
+	}
+	if err := secondState.EnqueueSync(writeCtx, testCredential, mediaID, 7); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 75*time.Millisecond)
+	defer cancelWait()
+	newer.FlushSync(waitCtx)
+	if waitCtx.Err() != context.DeadlineExceeded {
+		t.Fatal("second store did not wait for the in-flight drain")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-flushed:
+	case <-time.After(time.Second):
+		t.Fatal("older drain failed to release its lock")
+	}
+	newer.FlushSync(ctx)
+	if !slices.Equal(writes, []int{4, 7}) {
+		t.Fatalf("remote writes = %v; want [4 7]", writes)
+	}
+	if got, found, err := secondState.MediaProgress(ctx, mediaID); err != nil || !found || got != watched {
+		t.Fatalf("local progress = %#v, %v, %v; want %#v", got, found, err, watched)
 	}
 }
 

@@ -48,8 +48,9 @@ type stateStore interface {
 	MediaProgress(context.Context, int) (store.Progress, bool, error)
 	ResumeEntries(context.Context, int) ([]store.ResumeEntry, error)
 	EnqueueSync(context.Context, string, int, int) error
-	PendingSyncs(context.Context, string, int) ([]store.SyncItem, error)
-	DeleteSync(context.Context, int64) error
+	LockSync(context.Context) (func(), error)
+	PendingSyncs(context.Context, string, int, int) ([]store.SyncItem, error)
+	CompleteSync(context.Context, int, store.SyncItem) error
 	RecordSyncFailure(context.Context, int64, string) error
 }
 
@@ -99,8 +100,6 @@ type Service struct {
 
 	playbackMu sync.Mutex
 	active     *activePlayback
-
-	syncMu sync.Mutex
 
 	accountMu         sync.Mutex
 	accountCredential string
@@ -850,8 +849,12 @@ func (s *Service) PullSync(ctx context.Context) {
 	if !s.syncConfigured() {
 		return
 	}
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	unlock, err := s.state.LockSync(ctx)
+	if err != nil {
+		s.logSyncLockError(ctx, err)
+		return
+	}
+	defer unlock()
 
 	client, _, err := s.sync.Pin()
 	if err != nil {
@@ -936,23 +939,25 @@ func (s *Service) FlushSync(ctx context.Context) {
 	if !s.syncConfigured() {
 		return
 	}
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	unlock, err := s.state.LockSync(ctx)
+	if err != nil {
+		s.logSyncLockError(ctx, err)
+		return
+	}
+	defer unlock()
 	client, credential, err := s.sync.Pin()
 	if err != nil {
 		s.logSyncCredentialError(err)
 		return
 	}
-	items, err := s.state.PendingSyncs(ctx, credential, 32)
+	viewer, err := client.Viewer(ctx)
+	if err != nil {
+		s.logger.Printf("verify AniList viewer for progress sync: %v", err)
+		return
+	}
+	items, err := s.state.PendingSyncs(ctx, credential, viewer.ID, 32)
 	if err != nil {
 		s.logger.Printf("read AniList sync queue: %v", err)
-		return
-	}
-	if len(items) == 0 {
-		return
-	}
-	if _, err := client.Viewer(ctx); err != nil {
-		s.logger.Printf("verify AniList viewer for progress sync: %v", err)
 		return
 	}
 	for _, item := range items {
@@ -967,9 +972,15 @@ func (s *Service) FlushSync(ctx context.Context) {
 			}
 			continue
 		}
-		if err := s.state.DeleteSync(ctx, item.ID); err != nil {
+		if err := s.state.CompleteSync(ctx, viewer.ID, item); err != nil {
 			s.logger.Printf("clear AniList sync item: %v", err)
 		}
+	}
+}
+
+func (s *Service) logSyncLockError(ctx context.Context, err error) {
+	if ctx.Err() == nil {
+		s.logger.Printf("lock AniList sync: %v", err)
 	}
 }
 
@@ -987,6 +998,7 @@ func (s *Service) pushSync(ctx context.Context, client anilist.Authenticated, it
 	target := item.Episode
 	switch s.config.Sync.Conflict {
 	case "highest":
+		target = item.PeakEpisode
 		if found && remote.Progress > target {
 			target = remote.Progress
 		}
