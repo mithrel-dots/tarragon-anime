@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -419,6 +420,14 @@ func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
 }
 
 func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) {
+	episodes, media, err := s.refreshEpisodes(ctx, mediaID)
+	if err == nil && media.AiredEpisodes < 0 {
+		return nil, fmt.Errorf("AniList has no aired episode count for %s; try again when its metadata is available", media.Title)
+	}
+	return episodes, err
+}
+
+func (s *Service) refreshEpisodes(ctx context.Context, mediaID int) ([]Episode, anilist.Media, error) {
 	// Refresh airing metadata on each listing so a long-running plugin sees new releases.
 	var media anilist.Media
 	var err error
@@ -428,7 +437,7 @@ func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) 
 		err = fmt.Errorf("AniList client is unavailable")
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, anilist.Media{}, ctx.Err()
 	}
 	if err != nil {
 		s.cacheMu.RLock()
@@ -438,7 +447,7 @@ func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) 
 			cached, found, _ = s.cachedMedia(ctx, mediaID)
 		}
 		if !found {
-			return nil, err
+			return nil, anilist.Media{}, err
 		}
 		s.logger.Printf("AniList episodes unavailable, using cached media media_id=%d: %v", mediaID, err)
 		media = cached
@@ -456,7 +465,7 @@ func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) 
 	delete(s.episodes, mediaID)
 	s.cacheMu.Unlock()
 	if media.AiredEpisodes < 0 {
-		return nil, fmt.Errorf("AniList has no aired episode count for %s; try again when its metadata is available", media.Title)
+		return nil, media, nil
 	}
 	result := make([]Episode, 0, media.AiredEpisodes)
 	for number := 1; number <= media.AiredEpisodes; number++ {
@@ -469,20 +478,26 @@ func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) 
 	s.episodes[mediaID] = append([]Episode(nil), result...)
 	s.cacheMu.Unlock()
 	s.logger.Printf("AniList episodes media_id=%d count=%d", mediaID, len(result))
-	return result, nil
+	return result, media, nil
 }
 
 func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int) error {
-	episodes, err := s.Episodes(ctx, mediaID)
+	episode := Episode{MediaID: mediaID, Number: episodeNumber}
+	if mediaID <= 0 || episodeNumber <= 0 {
+		return fmt.Errorf("invalid episode %s", episode.ResultID())
+	}
+	episodes, media, err := s.refreshEpisodes(ctx, mediaID)
 	if err != nil {
 		return err
 	}
-	for _, episode := range episodes {
-		if episode.Number == episodeNumber {
-			return s.PlayEpisode(ctx, episode)
-		}
+	if index := episodeIndex(episodes, episodeNumber); index >= 0 {
+		return s.playEpisode(ctx, episodes, index, nil)
 	}
-	return fmt.Errorf("episode %d is not available for AniList %d", episodeNumber, mediaID)
+	if media.ID != mediaID || media.IDMal <= 0 {
+		return fmt.Errorf("episode %d is not available for AniList %d", episodeNumber, mediaID)
+	}
+	// An exact-ID match can play once without adding an unlisted episode to navigation.
+	return s.playEpisode(ctx, []Episode{episode}, 0, &media)
 }
 
 func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
@@ -497,12 +512,14 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 	if index < 0 {
 		return fmt.Errorf("episode %d is not available for AniList %d", episode.Number, episode.MediaID)
 	}
-	episode = episodes[index]
-	stream, resolvedEpisode, err := s.resolveStream(ctx, episode)
+	return s.playEpisode(ctx, episodes, index, nil)
+}
+
+func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int, exactMAL *anilist.Media) error {
+	stream, episode, err := s.resolveEpisodeStream(ctx, episodes[index], exactMAL)
 	if err != nil {
 		return err
 	}
-	episode = resolvedEpisode
 	malID := s.mediaMALID(ctx, episode)
 	start := s.resumePosition(ctx, episode)
 	s.logger.Printf("stream served provider=%s media_id=%d episode=%d", episode.Provider, episode.MediaID, episode.Number)
@@ -1107,6 +1124,10 @@ func (s *Service) invalidateStreams(episode Episode) {
 }
 
 func (s *Service) resolveStream(ctx context.Context, episode Episode) (mpv.Stream, Episode, error) {
+	return s.resolveEpisodeStream(ctx, episode, nil)
+}
+
+func (s *Service) resolveEpisodeStream(ctx context.Context, episode Episode, exactMAL *anilist.Media) (mpv.Stream, Episode, error) {
 	ctx = streamlog.WithResolution(ctx, s.logger, episode.MediaID, episode.Number, s.config.Translation)
 	ctx, cancel := context.WithCancelCause(ctx)
 	stopRootCancel := context.AfterFunc(s.rootCtx, func() { cancel(context.Cause(s.rootCtx)) })
@@ -1128,10 +1149,12 @@ func (s *Service) resolveStream(ctx context.Context, episode Episode) (mpv.Strea
 	// Populate media once, before provider workers can race on an AniList miss.
 	var media anilist.Media
 	var mediaErr error
-	for _, name := range names {
-		if name != episode.Provider && s.providers[name] != nil {
-			media, mediaErr = s.mediaFor(ctx, episode.MediaID)
-			break
+	if exactMAL == nil {
+		for _, name := range names {
+			if name != episode.Provider && s.providers[name] != nil {
+				media, mediaErr = s.mediaFor(ctx, episode.MediaID)
+				break
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1180,12 +1203,20 @@ func (s *Service) resolveStream(ctx context.Context, episode Episode) (mpv.Strea
 				err = fmt.Errorf("provider is unavailable")
 				return
 			}
-			if name != episode.Provider {
+			if exactMAL != nil || name != episode.Provider {
 				if mediaErr != nil {
 					out.reason, err = "media_failed", mediaErr
 					return
 				}
-				out.episode, out.reason, err = s.providerEpisode(attemptCtx, media, name, episode.Number)
+				if exactMAL != nil {
+					var ok bool
+					out.episode, out.reason, ok, err = s.malEpisode(attemptCtx, *exactMAL, name, episode.Number)
+					if !ok {
+						out.reason, err = "episode_unavailable", fmt.Errorf("provider cannot look up the exact MAL episode")
+					}
+				} else {
+					out.episode, out.reason, err = s.providerEpisode(attemptCtx, media, name, episode.Number)
+				}
 				if err != nil || attemptCtx.Err() != nil {
 					return
 				}
@@ -1439,7 +1470,7 @@ func (s *Service) malEpisode(ctx context.Context, media anilist.Media, name stri
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	if err == nil && (selected.Number != number || selected.ShowID == "" || selected.Value == "") {
+	if err == nil && (selected.Number != number || selected.ShowID != strconv.Itoa(media.IDMal) || selected.Value == "") {
 		err = fmt.Errorf("provider MAL lookup returned an invalid episode")
 	}
 	finish(streamlog.Outcome(ctx, err))

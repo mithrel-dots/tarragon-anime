@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"tarragon-anime/internal/anilist"
+	"tarragon-anime/internal/mpv"
 	"tarragon-anime/internal/provider"
 )
 
@@ -150,6 +151,107 @@ func (p malLookupTestProvider) LookupMALEpisode(ctx context.Context, malID, numb
 
 func (p malLookupTestProvider) LookupEpisode(context.Context, provider.Anime, int, string) (provider.Episode, error) {
 	return provider.Episode{}, errors.New("no explicit episode route")
+}
+
+func TestPlayOutOfListRequiresExactMALAndPlayableMedia(t *testing.T) {
+	const mediaID, malID, number = 195604, 61967, 2
+	for _, tc := range []struct {
+		name               string
+		aired, mal         int
+		noLookup, noMedia  bool
+		lookupErr          error
+		wrongShow, wrongEp bool
+		wantPlay           bool
+	}{
+		{name: "zero count", aired: 0, mal: malID, wantPlay: true},
+		{name: "unknown count", aired: -1, mal: malID, wantPlay: true},
+		{name: "stale count", aired: 1, mal: malID, wantPlay: true},
+		{name: "missing MAL ID", aired: 1},
+		{name: "no exact capability", aired: 1, mal: malID, noLookup: true},
+		{name: "exact route rejected", aired: 1, mal: malID, lookupErr: errors.New("wrong translation")},
+		{name: "wrong show", aired: 1, mal: malID, wrongShow: true},
+		{name: "wrong episode", aired: 1, mal: malID, wrongEp: true},
+		{name: "no playable media", aired: 1, mal: malID, noMedia: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exact := provider.Episode{ShowID: "61967", Number: number, Value: "2"}
+			var lookups, streams atomic.Int32
+			catalogue := raceTestProvider{
+				match: func(context.Context, int, []string, string) (provider.Anime, error) {
+					t.Error("out-of-list playback tried a title match")
+					return provider.Anime{ID: "similar-show"}, nil
+				},
+				episodes: func(context.Context, provider.Anime, string) ([]provider.Episode, error) {
+					return []provider.Episode{{ShowID: "similar-show", Number: number, Value: "2"}}, nil
+				},
+				streams: func(_ context.Context, episode provider.Episode, translation, _ string) ([]provider.Stream, error) {
+					streams.Add(1)
+					if episode != exact || translation != "dub" {
+						t.Errorf("Streams(%+v, %q) did not retain the exact request", episode, translation)
+					}
+					if tc.noMedia {
+						return []provider.Stream{{URL: "not playable"}}, nil
+					}
+					return []provider.Stream{{URL: "https://video.test/2.m3u8"}}, nil
+				},
+			}
+			var client provider.Client = catalogue
+			if !tc.noLookup {
+				client = malLookupTestProvider{raceTestProvider: catalogue, lookup: func(_ context.Context, id, episode int, translation string) (provider.Episode, error) {
+					lookups.Add(1)
+					if id != malID || episode != number || translation != "dub" {
+						t.Errorf("LookupMALEpisode(%d, %d, %q)", id, episode, translation)
+					}
+					selected := exact
+					if tc.wrongShow {
+						selected.ShowID = "123"
+					}
+					if tc.wrongEp {
+						selected.Number++
+					}
+					return selected, tc.lookupErr
+				}}
+			}
+			config := DefaultConfig()
+			config.Providers, config.Translation = []string{"player"}, "dub"
+			metadata := &cachingAniList{media: &anilist.Media{ID: mediaID, IDMal: tc.mal, Title: "Season 2", AiredEpisodes: tc.aired}}
+			player := &fakePlayer{session: newFakeSession()}
+			service := NewServiceWithProviders(metadata, map[string]provider.Client{"player": client}, player, nil, nil, nil, config, nil)
+			t.Cleanup(service.Close)
+
+			if err := service.PlayEpisode(t.Context(), Episode{MediaID: mediaID, Number: number}); err == nil || lookups.Load() != 0 || streams.Load() != 0 {
+				t.Fatalf("unlisted PlayEpisode resolved playback: %v", err)
+			}
+			err := service.Play(t.Context(), mediaID, number)
+			if tc.wantPlay {
+				if err != nil || player.plays != 1 {
+					t.Fatalf("Play() = %v, launches = %d", err, player.plays)
+				}
+				player.session.events <- mpv.Event{Type: mpv.EventPrevious}
+				player.session.events <- mpv.Event{Type: mpv.EventNext}
+				waitFor(t, func() bool { return len(player.session.messagesCopy()) == 2 })
+				if player.session.loadCount() != 0 {
+					t.Fatal("one-off playback had adjacent episodes")
+				}
+			} else if err == nil || player.plays != 0 {
+				t.Fatalf("Play() = %v, launches = %d", err, player.plays)
+			}
+			wantLookups, wantStreams := int32(0), int32(0)
+			if tc.mal > 0 && !tc.noLookup {
+				wantLookups = 1
+			}
+			if tc.wantPlay || tc.noMedia {
+				wantStreams = 1
+			}
+			episodes, err := service.Episodes(t.Context(), mediaID)
+			if len(episodes) != max(0, tc.aired) || (err != nil) != (tc.aired < 0) || episodeIndex(episodes, number) >= 0 {
+				t.Fatalf("listing changed: %v, %v", episodes, err)
+			}
+			if lookups.Load() != wantLookups || streams.Load() != wantStreams {
+				t.Fatalf("lookups and streams = %d/%d, want %d/%d", lookups.Load(), streams.Load(), wantLookups, wantStreams)
+			}
+		})
+	}
 }
 
 func TestProviderRaceUsesMALForCatalogueMisses(t *testing.T) {
