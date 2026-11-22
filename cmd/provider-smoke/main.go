@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -79,7 +80,7 @@ type event struct {
 
 type check struct {
 	action        string
-	output        string
+	output        diagnosticTail
 	mediaVerified bool
 }
 
@@ -88,7 +89,7 @@ type result struct {
 	elapsed  float64
 	checks   map[string]*check
 	expected []string
-	output   string
+	output   diagnosticTail
 }
 
 func newResults() map[string]*result {
@@ -99,12 +100,55 @@ func newResults() map[string]*result {
 	return results
 }
 
-func tail(s string) string {
-	const max = 16 * 1024
-	if len(s) > max {
-		return s[len(s)-max:]
+const diagnosticLimit = 16 * 1024
+
+type diagnosticTail struct {
+	text      []byte
+	lineStart int
+	discard   bool
+}
+
+func (d *diagnosticTail) Write(p []byte) (int, error) {
+	d.add(string(p))
+	return len(p), nil
+}
+
+func (d *diagnosticTail) add(chunk string) {
+	for chunk != "" {
+		newline := strings.IndexByte(chunk, '\n')
+		size := len(chunk)
+		if newline >= 0 {
+			size = newline + 1
+		}
+		if !d.discard {
+			excess := len(d.text) + size - diagnosticLimit
+			if excess > d.lineStart {
+				// The current line cannot fit even with all older lines evicted.
+				d.text = d.text[:d.lineStart]
+				d.discard = true
+			} else {
+				if excess > 0 {
+					// Evict full lines, including the newline at or after the cutoff.
+					cut := excess + bytes.IndexByte(d.text[excess-1:d.lineStart], '\n')
+					d.text = d.text[:copy(d.text, d.text[cut:])]
+					d.lineStart -= cut
+				}
+				d.text = append(d.text, chunk[:size]...)
+			}
+		}
+		if newline >= 0 {
+			d.lineStart = len(d.text)
+			d.discard = false
+		}
+		chunk = chunk[size:]
 	}
-	return s
+}
+
+func (d *diagnosticTail) detail() string {
+	if text := diagnostic(string(d.text)); text != "" {
+		return text
+	}
+	return "No completed check or diagnostic; inspect the runner error."
 }
 
 func consume(results map[string]*result, e event) {
@@ -116,7 +160,7 @@ func consume(results map[string]*result, e event) {
 		if e.Action == "pass" || e.Action == "fail" || e.Action == "skip" {
 			r.action, r.elapsed = e.Action, e.Elapsed
 		}
-		r.output = tail(r.output + e.Output)
+		r.output.add(e.Output)
 		return
 	}
 	c := r.checks[e.Test]
@@ -124,7 +168,7 @@ func consume(results map[string]*result, e event) {
 		c = &check{}
 		r.checks[e.Test] = c
 	}
-	c.output = tail(c.output + e.Output)
+	c.output.add(e.Output)
 	if e.Action == "output" && e.Output == "=== ATTR  "+e.Test+" "+providertest.MediaVerified+" true\n" {
 		c.mediaVerified = true
 	}
@@ -202,7 +246,10 @@ var urls = regexp.MustCompile(`https?://[^\s"<>]+`)
 
 func diagnostic(output string) string {
 	var lines []string
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
+		if len(line) > diagnosticLimit {
+			continue
+		}
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "===") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "PASS") || strings.HasPrefix(line, "FAIL") || strings.HasPrefix(line, "browser:") {
 			continue
@@ -215,9 +262,6 @@ func diagnostic(output string) string {
 	text = strings.Join(strings.Fields(text), " ")
 	if len(text) > 400 {
 		text = text[:400] + "…"
-	}
-	if text == "" {
-		return "No completed check or diagnostic; inspect the runner error."
 	}
 	return strings.NewReplacer("|", "\\|", "`", "'", "<", "&lt;", ">", "&gt;").Replace(text)
 }
@@ -248,7 +292,7 @@ func report(w io.Writer, results map[string]*result, started time.Time, runErr e
 			for _, test := range r.leaves() {
 				c := r.checks[test]
 				if c.action != "pass" {
-					fmt.Fprintf(w, "\n- **%s / %s:** %s\n", name, test, diagnostic(c.output))
+					fmt.Fprintf(w, "\n- **%s / %s:** %s\n", name, test, c.output.detail())
 					shown = true
 				}
 			}
@@ -259,7 +303,7 @@ func report(w io.Writer, results map[string]*result, started time.Time, runErr e
 				}
 			}
 			if !shown {
-				fmt.Fprintf(w, "\n- **%s:** %s\n", name, diagnostic(r.output))
+				fmt.Fprintf(w, "\n- **%s:** %s\n", name, r.output.detail())
 			}
 		}
 		if runErr != nil {
@@ -285,7 +329,8 @@ func run() int {
 	}
 	cmd := exec.Command("go", args...)
 	cmd.Env = append(os.Environ(), "ANIME_LIVE_MEDIA=1")
-	cmd.Stderr = os.Stderr
+	var stderr diagnosticTail
+	cmd.Stderr = &stderr
 	pipe, err := cmd.StdoutPipe()
 	if err == nil {
 		err = cmd.Start()
@@ -313,6 +358,9 @@ func run() int {
 		if waitErr := cmd.Wait(); err == nil {
 			err = waitErr
 		}
+	}
+	if detail := diagnostic(string(stderr.text)); detail != "" {
+		fmt.Fprintln(os.Stderr, detail)
 	}
 	var text strings.Builder
 	ok := report(&text, results, started, err)

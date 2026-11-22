@@ -104,13 +104,51 @@ func TestLiveSelectorMatchesRequiredTests(t *testing.T) {
 	}
 }
 
+func TestDiagnosticTailChunkedStderr(t *testing.T) {
+	var stderr diagnosticTail
+	// The writer can split a URL or its terminating newline anywhere.
+	chunks := []string{
+		"oversized https://example.test/" + strings.Repeat("a", diagnosticLimit/2),
+		strings.Repeat("a", diagnosticLimit/2) + "oversized-sentinel",
+		"\nuseful stderr https:",
+		"//example.test/short-sentinel",
+		"\nunterminated oversized https://example.test/" + strings.Repeat("a", diagnosticLimit),
+		"unterminated-sentinel",
+	}
+	for _, chunk := range chunks {
+		if n, err := stderr.Write([]byte(chunk)); n != len(chunk) || err != nil {
+			t.Fatalf("write = %d, %v; want %d, nil", n, err, len(chunk))
+		}
+		if len(stderr.text) > diagnosticLimit {
+			t.Fatal("diagnostic buffer exceeded its limit")
+		}
+	}
+	if got := stderr.detail(); got != "useful stderr [URL]" {
+		t.Fatalf("detail = %q", got)
+	}
+}
+
+func TestDiagnosticTailEvictsWholeLines(t *testing.T) {
+	var output diagnosticTail
+	output.add("https://example.test/" + strings.Repeat("a", diagnosticLimit/2) + "/evicted-sentinel\n")
+	useful := "useful " + strings.Repeat("b", diagnosticLimit/2) + "\n"
+	last := "last line without a newline"
+	output.add(useful)
+	output.add(last)
+	if string(output.text) != useful+last {
+		t.Fatal("tail did not retain exactly the latest whole lines")
+	}
+}
+
 func TestEventReportPreservesDiagnosticsAndRedactsSignedURLs(t *testing.T) {
 	results := newResults()
 	for _, e := range []event{
 		{Action: "run", Package: packagePrefix + "anipub", Test: "TestLive/sub"},
-		{Action: "output", Package: packagePrefix + "anipub", Test: "TestLive/sub", Output: "    live_test.go:10: HTTP 403 https://media.test/x?token=secret\n"},
+		{Action: "output", Package: packagePrefix + "anipub", Test: "TestLive/sub", Output: "https://media.test/" + strings.Repeat("a", diagnosticLimit)},
+		{Action: "output", Package: packagePrefix + "anipub", Test: "TestLive/sub", Output: "test-secret\n    live_test.go:10: HTTP 403 https://media.test/x?token=secret"},
 		{Action: "fail", Package: packagePrefix + "anipub", Test: "TestLive/sub"},
 		{Action: "fail", Package: packagePrefix + "anipub", Elapsed: 1.25},
+		{Action: "output", Package: packagePrefix + "animeflix", Output: "https://media.test/" + strings.Repeat("a", diagnosticLimit) + "package-secret\nuseful package error"},
 	} {
 		consume(results, e)
 	}
@@ -119,7 +157,7 @@ func TestEventReportPreservesDiagnosticsAndRedactsSignedURLs(t *testing.T) {
 		t.Fatal("failed run reported success")
 	}
 	text := output.String()
-	for _, want := range []string{"| anipub | FAIL | 0 | 1 | 0 | 1.2 |", "HTTP 403 [URL]", "| animeflix | ERROR", "Runner: exit status 1"} {
+	for _, want := range []string{"| anipub | FAIL | 0 | 1 | 0 | 1.2 |", "HTTP 403 [URL]", "| animeflix | ERROR", "**animeflix:** useful package error", "Runner: exit status 1"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in report:\n%s", want, text)
 		}
