@@ -363,6 +363,8 @@ func streamsFromCandidates(candidates []browser.Candidate, episode Episode, tran
 	}
 
 	worst := strings.EqualFold(quality, "worst")
+	wanted, qualityErr := strconv.Atoi(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(quality)), "p"))
+	numeric := qualityErr == nil && wanted > 0
 	sort.SliceStable(playable, func(i, j int) bool {
 		// Correlated Media is strongest. Otherwise manifests beat speculative
 		// MP4 requests, which may be initialization or media fragments.
@@ -382,11 +384,22 @@ func streamsFromCandidates(candidates []browser.Candidate, episode Episode, tran
 		if playable[i].class != playable[j].class {
 			return playable[i].class > playable[j].class
 		}
-		if playable[i].height != playable[j].height {
-			if worst {
-				return playable[i].height < playable[j].height
+		iHeight, jHeight := playable[i].height, playable[j].height
+		if iHeight != jHeight {
+			if numeric {
+				switch {
+				case iHeight == 0 || jHeight == 0:
+					return iHeight > jHeight
+				case iHeight > wanted && jHeight > wanted:
+					return iHeight < jHeight
+				case iHeight > wanted || jHeight > wanted:
+					return iHeight <= wanted
+				}
 			}
-			return playable[i].height > playable[j].height
+			if worst {
+				return iHeight < jHeight
+			}
+			return iHeight > jHeight
 		}
 		return playable[i].candidate.Observed < playable[j].candidate.Observed
 	})

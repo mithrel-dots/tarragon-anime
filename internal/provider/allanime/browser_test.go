@@ -199,14 +199,17 @@ func TestNamesEpisodeRequiresASeparator(t *testing.T) {
 func TestStreamsFromCandidatesPrefersThePlayedEpisode(t *testing.T) {
 	candidates := []browser.Candidate{
 		{URL: "https://cdn.test/videos/otherShowId/sub/1.mp4", Kind: "XHR", Status: 200, Observed: time.Millisecond},
+		{URL: "https://cdn.test/videos/ReHMC7TQnch3C6z8j/sub/1/720p.m3u8", Kind: "XHR", Status: 200},
 		playedCandidate(),
 	}
-	streams, err := streamsFromCandidates(candidates, testEpisode(), "sub", "https://mkissa.to", "best")
-	if err != nil {
-		t.Fatalf("streamsFromCandidates() error = %v", err)
-	}
-	if streams[0].URL != playedCandidate().URL {
-		t.Fatalf("first stream = %q, want the media the player loaded", streams[0].URL)
+	for _, quality := range []string{"best", "worst", "720p"} {
+		streams, err := streamsFromCandidates(candidates, testEpisode(), "sub", "https://mkissa.to", quality)
+		if err != nil {
+			t.Fatalf("streamsFromCandidates(%q) error = %v", quality, err)
+		}
+		if streams[0].URL != playedCandidate().URL {
+			t.Fatalf("first stream for %q = %q, want the media the player loaded", quality, streams[0].URL)
+		}
 	}
 }
 
@@ -229,6 +232,28 @@ func TestStreamsFromCandidatesHonoursQuality(t *testing.T) {
 	}
 	if worst[0].URL != candidates[0].URL {
 		t.Fatalf("worst stream = %q, want the 480p variant", worst[0].URL)
+	}
+
+	candidates = append(candidates, browser.Candidate{
+		URL: "https://cdn.test/videos/ReHMC7TQnch3C6z8j/sub/1/master.m3u8", Kind: "XHR", Status: 200,
+	})
+	for _, tt := range []struct {
+		quality string
+		first   int
+	}{
+		{"720p", 2},
+		{" 900P ", 2},
+		{"600", 0},
+		{"360p", 0},
+		{"2160p", 1},
+	} {
+		streams, err := streamsFromCandidates(candidates, testEpisode(), "sub", "https://mkissa.to", tt.quality)
+		if err != nil {
+			t.Fatalf("streamsFromCandidates(%q) error = %v", tt.quality, err)
+		}
+		if streams[0].URL != candidates[tt.first].URL || streams[len(streams)-1].URL != candidates[3].URL {
+			t.Fatalf("streams for %q = %+v, want %q first and the unknown resolution last", tt.quality, streams, candidates[tt.first].URL)
+		}
 	}
 }
 
