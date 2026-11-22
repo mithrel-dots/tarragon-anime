@@ -50,7 +50,8 @@ func (c *Client) cacheStreams(ctx context.Context, episode Episode, translation,
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	entry := streamEntry{streams: cloneStreams(streams), expires: c.now().Add(streamTTL)}
+	streams = cloneStreams(streams)
+	now := c.now()
 	// Check under the publication lock, after cloning. Never invalidate on
 	// cancellation: another request may have published a valid shared entry.
 	if err := ctx.Err(); err != nil {
@@ -59,7 +60,12 @@ func (c *Client) cacheStreams(ctx context.Context, episode Episode, translation,
 	if c.streamCache == nil {
 		c.streamCache = make(map[string]streamEntry)
 	}
-	c.streamCache[streamKey(episode, translation, quality)] = entry
+	for key, entry := range c.streamCache {
+		if !now.Before(entry.expires) {
+			delete(c.streamCache, key)
+		}
+	}
+	c.streamCache[streamKey(episode, translation, quality)] = streamEntry{streams: streams, expires: now.Add(streamTTL)}
 	return nil
 }
 

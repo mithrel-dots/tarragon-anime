@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tarragon-anime/internal/browser"
 	"tarragon-anime/internal/streamlog"
@@ -128,6 +129,34 @@ func TestCancelledStreamsNeverPublishOrInvalidateSharedCache(t *testing.T) {
 				t.Fatal("cancelled request consumed a cache hit")
 			}
 		})
+	}
+}
+
+func TestCacheInsertPrunesExpiredKeys(t *testing.T) {
+	c := NewClient(nil)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	old := Episode{ShowID: "show", Value: "1"}
+	live := Episode{ShowID: "show", Value: "2"}
+	next := Episode{ShowID: "show", Value: "3"}
+	streams := []Stream{{URL: "media"}}
+
+	if err := c.cacheStreams(t.Context(), old, "sub", "best", streams); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(streamTTL / 2)
+	if err := c.cacheStreams(t.Context(), live, "sub", "best", streams); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(streamTTL / 2)
+	if err := c.cacheStreams(t.Context(), next, "sub", "best", streams); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.streamCache[streamKey(old, "sub", "best")]; ok {
+		t.Fatal("expired key survived insert for another episode")
+	}
+	if _, ok := c.cachedStreams(live, "sub", "best"); !ok {
+		t.Fatal("insert pruned an unexpired key")
 	}
 }
 

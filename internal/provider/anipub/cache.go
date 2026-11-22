@@ -47,15 +47,18 @@ func (c *Client) cacheStreams(ctx context.Context, episode Episode, translation,
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	entry := streamEntry{
-		streams: cloneStreams(streams),
-		expires: time.Now().Add(streamTTL),
-	}
+	streams = cloneStreams(streams)
+	now := time.Now()
 	// A cancelled loser must neither replace nor invalidate a winner's entry.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.streamCache[streamKey(episode, translation, quality)] = entry
+	for key, entry := range c.streamCache {
+		if now.After(entry.expires) {
+			delete(c.streamCache, key)
+		}
+	}
+	c.streamCache[streamKey(episode, translation, quality)] = streamEntry{streams: streams, expires: now.Add(streamTTL)}
 	return nil
 }
 
