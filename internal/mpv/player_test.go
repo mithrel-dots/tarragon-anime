@@ -52,12 +52,8 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(session.Close)
-	if err := session.Load(t.Context(), Stream{URL: "https://video.test/next.m3u8"}, "Frieren - Episode 5", 0); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := session.AddSubtitle(t.Context(), "https://sub.test/next.ass"); err != nil {
-		t.Fatal(err)
+	if id, err := session.Load(t.Context(), Stream{URL: "https://video.test/next.m3u8", Subtitle: "https://sub.test/next.ass"}, "Frieren - Episode 5", 0); err != nil || id != 99 || id == session.InitialEntryID() {
+		t.Fatalf("replacement ID = %d, error = %v", id, err)
 	}
 	if err := session.ShowText(t.Context(), "Episode 5"); err != nil {
 		t.Fatal(err)
@@ -83,41 +79,42 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 		"--profile=anime",
 		"--idle=yes",
 		"--force-window=yes",
-		"--start=15.000",
 		"--input-ipc-server=",
-		"--sub-file=https://sub.test/en.ass",
-		"https://video.test/master.m3u8",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("mpv args %q do not contain %q", joined, expected)
 		}
 	}
-	var headerArgs []string
-	for _, arg := range strings.Split(joined, "\n") {
-		if strings.HasPrefix(arg, "--http-header-fields") {
-			headerArgs = append(headerArgs, arg)
+	for _, unexpected := range []string{"--sub-file", "--start", "--http-header-fields", "master.m3u8"} {
+		if strings.Contains(joined, unexpected) {
+			t.Errorf("mpv started with per-file argument %q: %s", unexpected, joined)
 		}
-	}
-	wantHeaders := []string{
-		"--http-header-fields-clr",
-		"--http-header-fields-append=Referer: https://mkissa.to/watch?ids=4,5",
-		"--http-header-fields-append=User-Agent: Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-		"--http-header-fields-append=X-Playback-Test: first, second",
-	}
-	if !slices.Equal(headerArgs, wantHeaders) {
-		t.Errorf("mpv header args = %q, want %q", headerArgs, wantHeaders)
 	}
 	commands, err := os.ReadFile(commandsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"mpv-version", "define-section", "Shift+N", "Shift+P", "Shift+S", "loadfile", "next.m3u8", "sub-add", "show-text"} {
+	for _, expected := range []string{
+		"mpv-version", "define-section", "Shift+N", "Shift+P", "Shift+S", "loadfile",
+		`"start":"15.000"`, `"sub-file":"https://sub.test/en.ass"`, "master.m3u8",
+		`"start":"0.000"`, `"sub-file":"https://sub.test/next.ass"`, "next.m3u8", "show-text",
+		"Referer: https://mkissa.to/watch?ids=4,5", "X-Playback-Test: first, second",
+	} {
 		if !strings.Contains(string(commands), expected) {
 			t.Errorf("mpv commands %q do not contain %q", commands, expected)
 		}
 	}
 	if !strings.Contains(string(commands), `"command":["set_property","http-header-fields",[]]`) {
 		t.Errorf("Load did not reset headers with a JSON array: %s", commands)
+	}
+	firstLoad := strings.Index(string(commands), `"name":"loadfile"`)
+	if firstLoad < 0 {
+		t.Fatalf("IPC did not load the first file: %s", commands)
+	}
+	for _, prop := range []string{"time-pos", "duration"} {
+		if !strings.Contains(string(commands[:firstLoad]), `,"`+prop+`"]`) {
+			t.Errorf("observer for %s not installed before load: %s", prop, commands)
+		}
 	}
 }
 
@@ -157,18 +154,137 @@ func TestPlayerPreservesHTTPHeadersWithRealMPV(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	select {
-	case got := <-requests:
-		for name, want := range headers {
-			if values := got.Values(name); !slices.Equal(values, []string{want}) {
-				t.Errorf("HTTP %s = %q, want [%q]", name, values, want)
+	id := session.InitialEntryID()
+	for i, fields := range []map[string]string{headers, {"X-Playback-Test": `alternate\path, second`}, nil} {
+		if i > 0 {
+			id, err = session.Load(ctx, Stream{URL: server.URL + "/media", Headers: fields}, "Replacement", 0)
+			if err != nil {
+				t.Fatal(err)
 			}
 		}
-		if values := got.Values("X-Stale"); len(values) != 0 {
-			t.Errorf("previous HTTP headers were not reset: X-Stale = %q", values)
+		select {
+		case got := <-requests:
+			for name := range headers {
+				if want, found := fields[name]; found {
+					if values := got.Values(name); !slices.Equal(values, []string{want}) {
+						t.Errorf("HTTP %s = %q, want [%q]", name, values, want)
+					}
+				} else if name != "User-Agent" && len(got.Values(name)) != 0 {
+					t.Errorf("HTTP %s carried over from prior load: %q", name, got.Values(name))
+				}
+			}
+			if values := got.Values("X-Stale"); len(values) != 0 {
+				t.Errorf("previous HTTP headers were not reset: X-Stale = %q", values)
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for local mpv HTTP request: %v", ctx.Err())
 		}
-	case <-ctx.Done():
-		t.Fatalf("waiting for local mpv HTTP request: %v", ctx.Err())
+		var ended Event
+		for ended.Type != EventEndFile {
+			select {
+			case event, ok := <-session.Events():
+				if !ok {
+					t.Fatal("mpv closed the event stream")
+				}
+				ended = event
+			case <-ctx.Done():
+				t.Fatal("mpv did not report the failed load")
+			}
+		}
+		if ended.Reason != "error" || ended.EntryID != id || ended.Error == "" {
+			t.Fatalf("failed load event = %+v, want entry %d", ended, id)
+		}
+	}
+}
+
+func TestPlayerScopesSubtitlesAndEventsWithRealMPV(t *testing.T) {
+	if _, err := exec.LookPath("mpv"); err != nil {
+		t.Skip("mpv is not installed")
+	}
+	dir := t.TempDir()
+	media := filepath.Join(dir, "video.y4m")
+	frame := append([]byte("FRAME\n"), make([]byte, 16*16*3/2)...)
+	video := append([]byte("YUV4MPEG2 W16 H16 F1:1 Ip A1:1 C420jpeg\n"), bytes.Repeat(frame, 5)...)
+	if err := os.WriteFile(media, video, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, second := filepath.Join(dir, "first, subtitle.srt"), filepath.Join(dir, "second.srt")
+	for _, subtitle := range []string{first, second} {
+		if err := os.WriteFile(subtitle, []byte("1\n00:00:00,000 --> 00:00:02,000\nTest subtitle\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	player := New([]string{"--vo=null", "--ao=null", "--pause", "--ytdl=no", "--load-scripts=no", "--sub-auto=no"}, nil)
+	player.configDir = dir
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	session, err := player.Play(ctx, Stream{URL: media, Subtitle: first}, "First", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	expect := func(typ EventType, id int64) Event {
+		t.Helper()
+		for {
+			select {
+			case event, ok := <-session.Events():
+				if !ok {
+					t.Fatal("mpv closed the event stream")
+				}
+				if event.Type == typ {
+					if event.EntryID != id {
+						t.Fatalf("event = %+v, want entry %d", event, id)
+					}
+					return event
+				}
+			case <-ctx.Done():
+				t.Fatalf("waiting for event %v for entry %d: %v", typ, id, ctx.Err())
+			}
+		}
+	}
+	id := session.InitialEntryID()
+	for i, subtitle := range []string{first, second, ""} {
+		if i > 0 {
+			next, err := session.Load(ctx, Stream{URL: media, Subtitle: subtitle}, "Next", 0)
+			if err != nil || next == id || next == 0 {
+				t.Fatalf("replacement ID = %d (prior %d), error = %v", next, id, err)
+			}
+			if ended := expect(EventEndFile, id); ended.Reason != "stop" {
+				t.Fatalf("replacement end event = %+v", ended)
+			}
+			id = next
+		}
+		expect(EventStartFile, id)
+		expect(EventFileLoaded, id)
+		expect(EventDuration, id)
+		data, err := session.(*Session).command(ctx, "get_property", "track-list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tracks []struct {
+			Type string `json:"type"`
+			File string `json:"external-filename"`
+		}
+		if err := json.Unmarshal(data, &tracks); err != nil {
+			t.Fatal(err)
+		}
+		var subtitles []string
+		for _, track := range tracks {
+			if track.Type == "sub" {
+				subtitles = append(subtitles, track.File)
+			}
+		}
+		if (subtitle == "" && len(subtitles) != 0) || (subtitle != "" && !slices.Equal(subtitles, []string{subtitle})) {
+			t.Fatalf("subtitle tracks = %q, want only %q", subtitles, subtitle)
+		}
+	}
+	for _, args := range [][]any{{"set_property", "speed", 20}, {"set_property", "pause", false}} {
+		if _, err := session.(*Session).command(ctx, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ended := expect(EventEndFile, id); ended.Reason != "eof" {
+		t.Fatalf("natural end event = %+v", ended)
 	}
 }
 
@@ -182,18 +298,30 @@ func TestSessionMapsIPCEvents(t *testing.T) {
 		message map[string]any
 		want    Event
 	}{
-		{name: "file loaded", message: map[string]any{"event": "file-loaded"}, want: Event{Type: EventFileLoaded}},
-		{name: "end file", message: map[string]any{"event": "end-file", "reason": "eof"}, want: Event{Type: EventEndFile, Reason: "eof"}},
-		{name: "end file error", message: map[string]any{"event": "end-file", "reason": "error", "error": "loading failed"}, want: Event{Type: EventEndFile, Reason: "error", Error: "loading failed"}},
-		{name: "shutdown", message: map[string]any{"event": "shutdown"}, want: Event{Type: EventShutdown}},
+		{name: "start file", message: map[string]any{"event": "start-file", "playlist_entry_id": 31}, want: Event{Type: EventStartFile, EntryID: 31}},
+		{name: "file loaded", message: map[string]any{"event": "file-loaded"}, want: Event{Type: EventFileLoaded, EntryID: 31}},
 		{name: "next", message: map[string]any{"event": "client-message", "args": []string{"tarragon-next"}}, want: Event{Type: EventNext}},
 		{name: "previous", message: map[string]any{"event": "client-message", "args": []string{"tarragon-previous"}}, want: Event{Type: EventPrevious}},
-		{name: "skip", message: map[string]any{"event": "client-message", "args": []string{"tarragon-skip"}}, want: Event{Type: EventSkip}},
-		{name: "position", message: map[string]any{"event": "property-change", "name": "time-pos", "data": 12.5}, want: Event{Type: EventPosition, Value: 12.5}},
-		{name: "duration", message: map[string]any{"event": "property-change", "name": "duration", "data": 24.5}, want: Event{Type: EventDuration, Value: 24.5}},
+		{name: "skip", message: map[string]any{"event": "client-message", "args": []string{"tarragon-skip"}}, want: Event{Type: EventSkip, EntryID: 31}},
+		{name: "position", message: map[string]any{"event": "property-change", "name": "time-pos", "data": 12.5}, want: Event{Type: EventPosition, EntryID: 31, Value: 12.5}},
+		{name: "duration", message: map[string]any{"event": "property-change", "name": "duration", "data": 24.5}, want: Event{Type: EventDuration, EntryID: 31, Value: 24.5}},
+		{name: "end file", message: map[string]any{"event": "end-file", "reason": "eof", "playlist_entry_id": 31}, want: Event{Type: EventEndFile, EntryID: 31, Reason: "eof"}},
+		{name: "start failing file", message: map[string]any{"event": "start-file", "playlist_entry_id": 32}, want: Event{Type: EventStartFile, EntryID: 32}},
+		{name: "end file error", message: map[string]any{"event": "end-file", "reason": "error", "file_error": "loading failed", "playlist_entry_id": 32}, want: Event{Type: EventEndFile, EntryID: 32, Reason: "error", Error: "loading failed"}},
+		{name: "shutdown", message: map[string]any{"event": "shutdown"}, want: Event{Type: EventShutdown}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			switch test.want.Type {
+			case EventFileLoaded, EventStartFile, EventDuration, EventShutdown:
+				var data any = 999 // Ignore values without a loaded entry.
+				if test.want.Type == EventDuration {
+					data = nil // An unavailable property is not a zero position.
+				}
+				if err := encoder.Encode(map[string]any{"event": "property-change", "name": "time-pos", "data": data}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := encoder.Encode(test.message); err != nil {
 				t.Fatal(err)
 			}
@@ -219,9 +347,11 @@ func TestSessionPreservesTelemetryBeforeEOF(t *testing.T) {
 	go func() {
 		encoder := json.NewEncoder(server)
 		for _, message := range []map[string]any{
+			{"event": "start-file", "playlist_entry_id": 1},
+			{"event": "file-loaded"},
 			{"event": "property-change", "name": "time-pos", "data": 12.5},
 			{"event": "property-change", "name": "duration", "data": 24.5},
-			{"event": "end-file", "reason": "eof"},
+			{"event": "end-file", "reason": "eof", "playlist_entry_id": 1},
 		} {
 			if err := encoder.Encode(message); err != nil {
 				eventsWritten <- err
@@ -256,9 +386,11 @@ func TestSessionPreservesTelemetryBeforeEOF(t *testing.T) {
 	}
 
 	want := []Event{
-		{Type: EventPosition, Value: 12.5},
-		{Type: EventDuration, Value: 24.5},
-		{Type: EventEndFile, Reason: "eof"},
+		{Type: EventStartFile, EntryID: 1},
+		{Type: EventFileLoaded, EntryID: 1},
+		{Type: EventPosition, EntryID: 1, Value: 12.5},
+		{Type: EventDuration, EntryID: 1, Value: 24.5},
+		{Type: EventEndFile, EntryID: 1, Reason: "eof"},
 	}
 	for _, expected := range want {
 		select {
@@ -278,6 +410,15 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 	protocolDone := make(chan error, 1)
 	go func() {
 		encoder := json.NewEncoder(server)
+		for _, message := range []map[string]any{
+			{"event": "start-file", "playlist_entry_id": 1},
+			{"event": "file-loaded"},
+		} {
+			if err := encoder.Encode(message); err != nil {
+				eventsWritten <- err
+				return
+			}
+		}
 		for index := 0; index < 2_000; index++ {
 			name := "time-pos"
 			if index%2 == 1 {
@@ -289,8 +430,7 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 			}
 		}
 		for _, message := range []map[string]any{
-			{"event": "file-loaded"},
-			{"event": "end-file", "reason": "eof"},
+			{"event": "end-file", "reason": "eof", "playlist_entry_id": 1},
 			{"event": "shutdown"},
 			{"event": "client-message", "args": []string{"tarragon-next"}},
 			{"event": "client-message", "args": []string{"tarragon-previous"}},
@@ -333,7 +473,7 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []EventType{EventFileLoaded, EventEndFile, EventShutdown, EventNext, EventPrevious, EventSkip}
+	want := []EventType{EventStartFile, EventFileLoaded, EventEndFile, EventShutdown, EventNext, EventPrevious, EventSkip}
 	var got []EventType
 	deadline := time.After(time.Second)
 	for len(got) < len(want) {
@@ -411,8 +551,10 @@ func TestSessionDeliversQueuedEventsAfterIPCEnds(t *testing.T) {
 	session, server := protocolSession(t)
 	encoder := json.NewEncoder(server)
 	for _, message := range []map[string]any{
+		{"event": "start-file", "playlist_entry_id": 1},
+		{"event": "file-loaded"},
 		{"event": "property-change", "name": "time-pos", "data": 42.5},
-		{"event": "end-file", "reason": "eof"},
+		{"event": "end-file", "reason": "eof", "playlist_entry_id": 1},
 		{"event": "shutdown"},
 	} {
 		if err := encoder.Encode(message); err != nil {
@@ -426,8 +568,10 @@ func TestSessionDeliversQueuedEventsAfterIPCEnds(t *testing.T) {
 	}
 
 	want := []Event{
-		{Type: EventPosition, Value: 42.5},
-		{Type: EventEndFile, Reason: "eof"},
+		{Type: EventStartFile, EntryID: 1},
+		{Type: EventFileLoaded, EntryID: 1},
+		{Type: EventPosition, EntryID: 1, Value: 42.5},
+		{Type: EventEndFile, EntryID: 1, Reason: "eof"},
 		{Type: EventShutdown},
 	}
 	for _, expected := range want {
@@ -670,8 +814,8 @@ func TestMPVHelperProcess(t *testing.T) {
 	encoder := json.NewEncoder(conn)
 	for scanner.Scan() {
 		var request struct {
-			Command   []any `json:"command"`
-			RequestID int   `json:"request_id"`
+			Command   json.RawMessage `json:"command"`
+			RequestID int             `json:"request_id"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &request) != nil {
 			os.Exit(5)
@@ -679,8 +823,17 @@ func TestMPVHelperProcess(t *testing.T) {
 		file, _ := os.OpenFile(os.Getenv("MPV_COMMANDS_FILE"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		_, _ = file.Write(append(append([]byte(nil), scanner.Bytes()...), '\n'))
 		_ = file.Close()
-		_ = encoder.Encode(map[string]any{"request_id": request.RequestID, "error": "success", "data": "ok"})
-		if len(request.Command) > 0 && request.Command[0] == "quit" {
+		var data any = "ok"
+		switch {
+		case bytes.Contains(request.Command, []byte("master.m3u8")):
+			data = map[string]int{"playlist_entry_id": request.RequestID}
+		case bytes.Contains(request.Command, []byte("next.m3u8")):
+			data = nil
+		case string(request.Command) == `["get_property","playlist"]`:
+			data = []map[string]any{{"id": 99, "filename": "https://video.test/next.m3u8"}}
+		}
+		_ = encoder.Encode(map[string]any{"request_id": request.RequestID, "error": "success", "data": data})
+		if string(request.Command) == `["quit"]` {
 			break
 		}
 	}

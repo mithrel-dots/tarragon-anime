@@ -35,13 +35,16 @@ const (
 	EventPosition
 	EventDuration
 	EventSkip
+	EventStartFile
 )
 
 type Event struct {
-	Type   EventType
-	Reason string
-	Error  string
-	Value  float64
+	Type     EventType
+	EntryID  int64
+	InsertID int64
+	Reason   string
+	Error    string
+	Value    float64
 }
 
 type Player struct {
@@ -53,8 +56,8 @@ type Player struct {
 
 type SessionController interface {
 	Events() <-chan Event
-	Load(context.Context, Stream, string, float64) error
-	AddSubtitle(context.Context, string) error
+	InitialEntryID() int64
+	Load(context.Context, Stream, string, float64) (int64, error)
 	ShowText(context.Context, string) error
 	Close()
 }
@@ -82,22 +85,7 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 		"--idle=yes",
 		"--force-window=yes",
 		"--input-ipc-server="+socket,
-		"--force-media-title="+title,
 	)
-	if start > 0 {
-		args = append(args, fmt.Sprintf("--start=%.3f", start))
-	}
-	if fields := headerFields(stream.Headers); len(fields) > 0 {
-		// An empty assignment leaves a blank header, so clear the list explicitly.
-		args = append(args, "--http-header-fields-clr")
-		for _, field := range fields {
-			args = append(args, "--http-header-fields-append="+field)
-		}
-	}
-	if stream.Subtitle != "" {
-		args = append(args, "--sub-file="+stream.Subtitle)
-	}
-	args = append(args, "--", stream.URL)
 
 	cmd := exec.Command("mpv", args...)
 	cmd.Stdout = io.Discard
@@ -121,7 +109,7 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 	go session.wait(exited)
 
 	if _, err := session.command(ctx, "get_property", "mpv-version"); err != nil {
-		session.kill()
+		session.Close()
 		return nil, fmt.Errorf("initialize mpv IPC: %w", err)
 	}
 	commands := [][]any{
@@ -132,9 +120,14 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 	}
 	for _, command := range commands {
 		if _, err := session.command(ctx, command...); err != nil {
-			session.kill()
+			session.Close()
 			return nil, fmt.Errorf("configure mpv IPC: %w", err)
 		}
+	}
+	session.initialEntryID, err = session.Load(ctx, stream, title, start)
+	if err != nil {
+		session.Close()
+		return nil, fmt.Errorf("load initial file: %w", err)
 	}
 	return session, nil
 }
@@ -175,6 +168,11 @@ type Session struct {
 	readerDone chan struct{}
 	eventDone  chan struct{}
 
+	initialEntryID int64
+	// These describe the file currently being read from the IPC stream.
+	readingEntryID int64
+	fileLoaded     bool
+
 	writeMu chan struct{}
 	mu      sync.Mutex
 	nextID  int
@@ -202,6 +200,19 @@ type ipcResponse struct {
 	err  error
 }
 
+type ipcMessage struct {
+	Event     string          `json:"event"`
+	Error     string          `json:"error"`
+	FileError string          `json:"file_error"`
+	RequestID int             `json:"request_id"`
+	Data      json.RawMessage `json:"data"`
+	Name      string          `json:"name"`
+	Reason    string          `json:"reason"`
+	Args      []string        `json:"args"`
+	EntryID   int64           `json:"playlist_entry_id"`
+	InsertID  int64           `json:"playlist_insert_id"`
+}
+
 func newSession(conn net.Conn, cmd *exec.Cmd, socket string, logger *log.Logger) *Session {
 	return &Session{
 		conn: conn, cmd: cmd, socket: socket, logger: logger,
@@ -216,28 +227,46 @@ func (s *Session) Events() <-chan Event {
 	return s.events
 }
 
-func (s *Session) Load(ctx context.Context, stream Stream, title string, start float64) error {
-	if _, err := s.command(ctx, "set_property", "http-header-fields", headerFields(stream.Headers)); err != nil {
-		return err
-	}
-	if _, err := s.command(ctx, "set_property", "force-media-title", title); err != nil {
-		return err
-	}
-	if _, err := s.command(ctx, "set_property", "start", fmt.Sprintf("%.3f", start)); err != nil {
-		return err
-	}
-	if _, err := s.command(ctx, "loadfile", stream.URL, "replace"); err != nil {
-		return err
-	}
-	return nil
+func (s *Session) InitialEntryID() int64 {
+	return s.initialEntryID
 }
 
-func (s *Session) AddSubtitle(ctx context.Context, subtitle string) error {
-	if subtitle == "" {
-		return nil
+func (s *Session) Load(ctx context.Context, stream Stream, title string, start float64) (int64, error) {
+	// A native list keeps commas and backslashes in header values intact.
+	if _, err := s.command(ctx, "set_property", "http-header-fields", headerFields(stream.Headers)); err != nil {
+		return 0, err
 	}
-	_, err := s.command(ctx, "sub-add", subtitle, "select")
-	return err
+	options := map[string]string{"force-media-title": title, "start": fmt.Sprintf("%.3f", start)}
+	if stream.Subtitle != "" {
+		options["sub-file"] = stream.Subtitle
+	}
+	// Named arguments avoid the insertion-index slot added in mpv 0.38.
+	data, err := s.request(ctx, map[string]any{
+		"name": "loadfile", "url": stream.URL, "flags": "replace", "options": options,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var loaded struct {
+		EntryID int64 `json:"playlist_entry_id"`
+	}
+	if json.Unmarshal(data, &loaded) == nil && loaded.EntryID > 0 {
+		return loaded.EntryID, nil
+	}
+	// Older mpv releases do not return the ID from loadfile.
+	data, err = s.command(ctx, "get_property", "playlist")
+	if err != nil {
+		return 0, err
+	}
+	var playlist []struct {
+		ID       int64  `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if json.Unmarshal(data, &playlist) == nil && len(playlist) == 1 &&
+		playlist[0].Filename == stream.URL && playlist[0].ID > 0 {
+		return playlist[0].ID, nil
+	}
+	return 0, fmt.Errorf("mpv did not identify the replaced playlist entry")
 }
 
 func (s *Session) ShowText(ctx context.Context, message string) error {
@@ -273,6 +302,10 @@ func (s *Session) Close() {
 }
 
 func (s *Session) command(ctx context.Context, args ...any) (json.RawMessage, error) {
+	return s.request(ctx, args)
+}
+
+func (s *Session) request(ctx context.Context, command any) (json.RawMessage, error) {
 	s.mu.Lock()
 	s.nextID++
 	id := s.nextID
@@ -280,7 +313,7 @@ func (s *Session) command(ctx context.Context, args ...any) (json.RawMessage, er
 	s.pending[id] = response
 	s.mu.Unlock()
 
-	message := map[string]any{"command": args, "request_id": id}
+	message := map[string]any{"command": command, "request_id": id}
 	select {
 	case s.writeMu <- struct{}{}:
 	case <-s.done:
@@ -341,15 +374,7 @@ func (s *Session) readIPC() {
 	scanner := bufio.NewScanner(s.conn)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
-		var message struct {
-			Event     string          `json:"event"`
-			Error     string          `json:"error"`
-			RequestID int             `json:"request_id"`
-			Data      json.RawMessage `json:"data"`
-			Name      string          `json:"name"`
-			Reason    string          `json:"reason"`
-			Args      []string        `json:"args"`
-		}
+		var message ipcMessage
 		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
 			continue
 		}
@@ -366,44 +391,56 @@ func (s *Session) readIPC() {
 				response <- ipcResponse{data: message.Data, err: err}
 			}
 		}
-		s.handleEvent(message.Event, message.Name, message.Reason, message.Error, message.Args, message.Data)
+		s.handleEvent(message)
 	}
 	s.finish()
 }
 
-func (s *Session) handleEvent(event, name, reason, eventError string, args []string, data json.RawMessage) {
-	switch event {
+func (s *Session) handleEvent(message ipcMessage) {
+	switch message.Event {
+	case "start-file":
+		s.readingEntryID, s.fileLoaded = message.EntryID, false
+		s.emit(Event{Type: EventStartFile, EntryID: message.EntryID})
 	case "file-loaded":
 		s.logger.Printf("mpv event=file-loaded")
-		s.emit(Event{Type: EventFileLoaded})
+		s.fileLoaded = true
+		s.emit(Event{Type: EventFileLoaded, EntryID: s.readingEntryID})
 	case "end-file":
-		s.logger.Printf("mpv event=end-file reason=%s error=%q", reason, eventError)
-		s.emit(Event{Type: EventEndFile, Reason: reason, Error: eventError})
+		if message.FileError == "" {
+			message.FileError = message.Error
+		}
+		s.logger.Printf("mpv event=end-file reason=%s error=%q", message.Reason, message.FileError)
+		s.emit(Event{Type: EventEndFile, EntryID: message.EntryID, InsertID: message.InsertID, Reason: message.Reason, Error: message.FileError})
+		if message.EntryID == s.readingEntryID {
+			s.readingEntryID, s.fileLoaded = 0, false
+		}
 	case "shutdown":
 		s.logger.Printf("mpv event=shutdown")
 		s.emit(Event{Type: EventShutdown})
 	case "client-message":
-		if len(args) == 0 {
+		if len(message.Args) == 0 {
 			return
 		}
-		switch args[0] {
+		switch message.Args[0] {
 		case "tarragon-next":
 			s.emit(Event{Type: EventNext})
 		case "tarragon-previous":
 			s.emit(Event{Type: EventPrevious})
 		case "tarragon-skip":
-			s.emit(Event{Type: EventSkip})
+			s.emit(Event{Type: EventSkip, EntryID: s.readingEntryID})
 		}
 	case "property-change":
-		var value float64
-		if err := json.Unmarshal(data, &value); err != nil {
+		// These notifications have no ID. Only accept values between
+		// file-loaded and end-file for the entry announced by start-file.
+		var value *float64
+		if !s.fileLoaded || s.readingEntryID == 0 || json.Unmarshal(message.Data, &value) != nil || value == nil {
 			return
 		}
-		switch name {
+		switch message.Name {
 		case "time-pos":
-			s.emit(Event{Type: EventPosition, Value: value})
+			s.emit(Event{Type: EventPosition, EntryID: s.readingEntryID, Value: *value})
 		case "duration":
-			s.emit(Event{Type: EventDuration, Value: value})
+			s.emit(Event{Type: EventDuration, EntryID: s.readingEntryID, Value: *value})
 		}
 	}
 }

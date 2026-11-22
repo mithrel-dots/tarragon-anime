@@ -106,14 +106,13 @@ type loadCall struct {
 type fakeSession struct {
 	events chan mpv.Event
 
-	mu        sync.Mutex
-	loads     []loadCall
-	seeks     []float64
-	subtitles []string
-	messages  []string
-	closed    bool
-	closedCh  chan struct{}
-	loadErr   error
+	mu       sync.Mutex
+	loads    []loadCall
+	seeks    []float64
+	messages []string
+	closed   bool
+	closedCh chan struct{}
+	loadErr  error
 }
 
 func newFakeSession() *fakeSession {
@@ -122,18 +121,13 @@ func newFakeSession() *fakeSession {
 
 func (s *fakeSession) Events() <-chan mpv.Event { return s.events }
 
-func (s *fakeSession) Load(_ context.Context, stream mpv.Stream, title string, start float64) error {
+func (s *fakeSession) InitialEntryID() int64 { return 1 }
+
+func (s *fakeSession) Load(_ context.Context, stream mpv.Stream, title string, start float64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loads = append(s.loads, loadCall{stream: stream, title: title, start: start})
-	return s.loadErr
-}
-
-func (s *fakeSession) AddSubtitle(_ context.Context, subtitle string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.subtitles = append(s.subtitles, subtitle)
-	return nil
+	return int64(len(s.loads) + 1), s.loadErr
 }
 
 func (s *fakeSession) Seek(_ context.Context, position float64) error {
@@ -187,12 +181,6 @@ func (s *fakeSession) messagesCopy() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.messages...)
-}
-
-func (s *fakeSession) subtitleCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.subtitles)
 }
 
 func (s *fakeSession) isClosed() bool {
@@ -441,9 +429,10 @@ func TestCloseWaitsForFinalProgressSave(t *testing.T) {
 	service := NewService(&cachingAniList{}, navigationProvider{}, &fakePlayer{session: session}, state, nil, nil, config, nil)
 	startTestPlayback(t, service)
 
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 40}
-	session.events <- mpv.Event{Type: mpv.EventSkip}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 40}
+	session.events <- mpv.Event{Type: mpv.EventSkip, EntryID: 1}
 	waitFor(t, func() bool { return len(session.messagesCopy()) == 1 })
 
 	closed := make(chan struct{})
@@ -496,9 +485,10 @@ func TestPlaybackAutoNextAndPrevious(t *testing.T) {
 		t.Fatalf("initial resume position = %v, want 37", player.start)
 	}
 
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 1400}
-	session.events <- mpv.Event{Type: mpv.EventEndFile, Reason: "eof"}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 1400}
+	session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"}
 	waitFor(t, func() bool { return session.loadCount() == 1 })
 	if call := session.lastLoad(); call.stream.URL != "https://video.test/2.m3u8" || call.start != 0 {
 		t.Fatalf("auto-next load = %#v", call)
@@ -511,6 +501,108 @@ func TestPlaybackAutoNextAndPrevious(t *testing.T) {
 	waitFor(t, func() bool { return session.loadCount() == 2 })
 	if call := session.lastLoad(); call.stream.URL != "https://video.test/1.m3u8" || call.start != 0 {
 		t.Fatalf("previous load = %#v", call)
+	}
+}
+
+func TestPlaybackNavigationKeepsQueuedEventsWithTheirEntry(t *testing.T) {
+	for _, reason := range []string{"eof", "stop"} {
+		t.Run(reason, func(t *testing.T) {
+			session, state := newFakeSession(), newMemoryState()
+			service := NewService(&cachingAniList{}, navigationProvider{}, &fakePlayer{session: session}, state, nil, nil, DefaultConfig(), nil)
+			defer service.Close()
+			startTestPlayback(t, service)
+
+			session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 25}
+			session.events <- mpv.Event{Type: mpv.EventNext}
+			session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 50}
+			session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: reason}
+			session.events <- mpv.Event{Type: mpv.EventStartFile, EntryID: 2}
+			session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 2}
+			session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"}
+			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 100}
+			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 2, Value: 4}
+			close(session.events)
+			service.workers.Wait()
+
+			if old := state.saved(154587, 1); old.Position != 50 || old.Duration != 100 || old.Complete != (reason == "eof") {
+				t.Fatalf("old progress = %+v", old)
+			}
+			if next := state.saved(154587, 2); next.Position != 4 || next.Duration != 0 || next.Complete {
+				t.Fatalf("replacement progress = %+v", next)
+			}
+			if session.loadCount() != 1 {
+				t.Fatalf("load count = %d, want exactly one navigation", session.loadCount())
+			}
+		})
+	}
+}
+
+func TestPlaybackWithoutUsefulProgressPreservesSavedRecord(t *testing.T) {
+	for _, mode := range []string{"failed", "idle", "resume-sample", "unloaded-eof"} {
+		t.Run(mode, func(t *testing.T) {
+			session, state := newFakeSession(), newMemoryState()
+			saved := store.Progress{MediaID: 154587, Episode: 1, Position: 50, Duration: 100}
+			state.progress[[2]int{saved.MediaID, saved.Episode}] = saved
+			player := &fakePlayer{session: session}
+			config := DefaultConfig()
+			config.ResumeRewind = 5
+			service := NewService(&cachingAniList{}, navigationProvider{}, player, state, nil, nil, config, nil)
+			defer service.Close()
+			startTestPlayback(t, service)
+
+			switch mode {
+			case "failed":
+				session.events <- mpv.Event{Type: mpv.EventStartFile, EntryID: 1}
+				session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "error"}
+			case "idle":
+				session.events <- mpv.Event{Type: mpv.EventPosition, Value: 0}
+			case "unloaded-eof":
+				session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"}
+			case "resume-sample":
+				session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+				session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+				session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: player.start}
+			}
+			session.events <- mpv.Event{Type: mpv.EventShutdown}
+			service.workers.Wait()
+			if got := state.saved(saved.MediaID, saved.Episode); got != saved {
+				t.Fatalf("progress = %+v, want %+v", got, saved)
+			}
+		})
+	}
+}
+
+func TestPlaybackStopAfterThresholdDoesNotAdvanceOrSyncEOF(t *testing.T) {
+	for _, pos := range []float64{80, 90} {
+		t.Run(fmt.Sprint(pos), func(t *testing.T) {
+			session, state := newFakeSession(), newMemoryState()
+			provider := &autoNextProvider{episodes: []int{1, 2}}
+			syncer := &fakeSync{fail: fmt.Errorf("offline")}
+			config := DefaultConfig()
+			config.AutoNextThresholdPercent = 80
+			config.Sync.ThresholdPercent = 90
+			config.Sync.Trigger = "eof"
+			service := NewService(&cachingAniList{}, provider, &fakePlayer{session: session}, state, nil, syncer, config, nil)
+			defer service.Close()
+			startTestPlayback(t, service)
+
+			session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+			session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: pos}
+			waitFor(t, func() bool { return provider.callsFor(2) == 1 })
+			session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "stop"}
+			close(session.events)
+			service.workers.Wait()
+
+			if saved := state.saved(154587, 1); saved.Position != pos || saved.Complete != (pos == 90) {
+				t.Fatalf("progress = %+v", saved)
+			}
+			if pending, _ := state.PendingSyncs(t.Context(), 10); len(pending) != 0 || session.loadCount() != 0 || session.isClosed() {
+				t.Fatalf("queued = %v, loads = %d, closed = %t", pending, session.loadCount(), session.isClosed())
+			}
+		})
 	}
 }
 
@@ -538,7 +630,8 @@ func TestPlaybackCanDisableAutoNextAndResume(t *testing.T) {
 	if player.start != 0 {
 		t.Fatalf("initial resume position = %v, want 0", player.start)
 	}
-	session.events <- mpv.Event{Type: mpv.EventEndFile, Reason: "eof"}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"}
 	select {
 	case <-session.closedCh:
 	case <-time.After(time.Second):
@@ -567,8 +660,9 @@ func TestPlaybackThresholdMarksEpisodeComplete(t *testing.T) {
 	if err := service.PlayEpisode(t.Context(), episodes[0]); err != nil {
 		t.Fatal(err)
 	}
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 90}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 90}
 	waitFor(t, func() bool { return state.saved(154587, 1).Complete })
 	if progress := state.saved(154587, 1); progress.Position != 90 || progress.Duration != 100 {
 		t.Fatalf("threshold progress = %#v", progress)
@@ -597,15 +691,15 @@ func TestPlaybackAutomaticallySkipsIntroAndManualSkipsOutro(t *testing.T) {
 	if err := service.PlayEpisode(t.Context(), episodes[0]); err != nil {
 		t.Fatal(err)
 	}
-	session.events <- mpv.Event{Type: mpv.EventFileLoaded}
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 140}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 6}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 140}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 6}
 	waitFor(t, func() bool { return session.seekCount() == 1 })
 	if got := session.lastSeek(); got != 20 {
 		t.Fatalf("automatic intro seek = %v, want 20", got)
 	}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 50}
-	session.events <- mpv.Event{Type: mpv.EventSkip}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 50}
+	session.events <- mpv.Event{Type: mpv.EventSkip, EntryID: 1}
 	waitFor(t, func() bool { return session.seekCount() == 2 })
 	if got := session.lastSeek(); got != 100 {
 		t.Fatalf("manual outro seek = %v, want 100", got)
@@ -632,23 +726,22 @@ func TestPlaybackAutoNextPrefetchesAndReusesSession(t *testing.T) {
 	if err := service.PlayEpisode(t.Context(), episodes[0]); err != nil {
 		t.Fatal(err)
 	}
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 80}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 80}
 	waitFor(t, func() bool { return provider.callsFor(2) == 1 })
 	if session.loadCount() != 0 {
 		t.Fatalf("load count before current episode ends = %d, want 0", session.loadCount())
 	}
-	session.events <- mpv.Event{Type: mpv.EventEndFile, Reason: "eof"}
+	session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"}
 	waitFor(t, func() bool { return session.loadCount() == 1 })
 	if player.plays != 1 {
 		t.Fatalf("mpv Play calls = %d, want 1", player.plays)
 	}
 	call := session.lastLoad()
-	if call.stream.URL != "https://video.test/2.m3u8" || call.title != "Frieren - Episode 2" || call.start != 0 {
+	if call.stream.URL != "https://video.test/2.m3u8" || call.stream.Subtitle == "" || call.title != "Frieren - Episode 2" || call.start != 0 {
 		t.Fatalf("auto-next load = %#v", call)
 	}
-	session.events <- mpv.Event{Type: mpv.EventFileLoaded}
-	waitFor(t, func() bool { return session.subtitleCount() == 1 })
 	if provider.callsFor(2) != 1 || session.isClosed() {
 		t.Fatalf("provider calls for episode 2 = %d, closed = %v", provider.callsFor(2), session.isClosed())
 	}
@@ -667,8 +760,9 @@ func TestPlaybackAutoNextFailureLeavesMPVOpen(t *testing.T) {
 	defer service.Close()
 	startTestPlayback(t, service)
 
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 80}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 80}
 	waitFor(t, func() bool { return len(session.messagesCopy()) > 0 })
 	if got := session.messagesCopy()[0]; got != "Could not prepare next episode" {
 		t.Fatalf("failure message = %q", got)
@@ -688,8 +782,9 @@ func TestPlaybackAutoNextLastEpisodeLeavesMPVOpen(t *testing.T) {
 	defer service.Close()
 	startTestPlayback(t, service)
 
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 80}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 80}
 	waitFor(t, func() bool { return len(session.messagesCopy()) > 0 })
 	if got := session.messagesCopy()[0]; got != "No next episode available" {
 		t.Fatalf("last episode message = %q", got)
@@ -713,8 +808,9 @@ func TestPlaybackManualNavigationCancelsAutoNextPrefetch(t *testing.T) {
 	defer service.Close()
 	startTestPlayback(t, service)
 
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 80}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 80}
 	select {
 	case <-provider.started:
 	case <-time.After(time.Second):
@@ -744,8 +840,9 @@ func TestCloseCancelsAndWaitsForPrefetch(t *testing.T) {
 	config.AutoNextThresholdPercent = 80
 	service := NewService(&cachingAniList{}, provider, &fakePlayer{session: session}, nil, nil, nil, config, nil)
 	startTestPlayback(t, service)
-	session.events <- mpv.Event{Type: mpv.EventDuration, Value: 100}
-	session.events <- mpv.Event{Type: mpv.EventPosition, Value: 80}
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 80}
 	select {
 	case <-provider.started:
 	case <-time.After(time.Second):
@@ -815,7 +912,8 @@ func TestPlaybackLoadInvalidatesResolvedEpisode(t *testing.T) {
 					if len(fallback.invalidations) != 0 {
 						t.Fatal("successful Load invalidated streams")
 					}
-					service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventEndFile, Reason: "error"})
+					service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventStartFile, EntryID: 2})
+					service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventEndFile, EntryID: 2, Reason: "error"})
 				}
 				want := invalidationCall{provider.Episode{ShowID: "animepahe-show", Number: 1, Value: "animepahe-episode"}, "dub", "worst"}
 				if len(primary.invalidations) != 0 || len(fallback.invalidations) != 1 || fallback.invalidations[0] != want {

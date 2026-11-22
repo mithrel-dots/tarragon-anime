@@ -55,7 +55,7 @@ func TestPlayInvalidatesResolvedProviderOnFailure(t *testing.T) {
 				t.Fatalf("Play() error = %v, want %v", err, player.err)
 			}
 			if err == nil {
-				session.events <- mpv.Event{Type: mpv.EventEndFile, Reason: reason}
+				session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: session.InitialEntryID(), Reason: reason}
 				close(session.events)
 				service.workers.Wait()
 			}

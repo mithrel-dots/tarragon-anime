@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -120,26 +121,36 @@ type activePlayback struct {
 	session  mpv.SessionController
 	episodes []Episode
 	index    int
-	stream   mpv.Stream
+	entryID  int64
+	pending  []pendingEpisode
 	loaded   bool
 	malID    int
 
-	position        float64
-	duration        float64
-	lastSaved       time.Time
-	subtitlePending bool
-	complete        bool
-	synced          bool
-	skipTimes       []aniskip.SkipTime
-	skipLoaded      bool
-	skipped         map[int]bool
-	nextResults     chan nextResult
-	nextPrefetch    *nextPrefetch
-	nextReady       *nextResult
-	nextGeneration  uint64
-	nextTriggered   bool
-	ended           bool
-	closeOnce       sync.Once
+	startPosition  float64
+	position       float64
+	duration       float64
+	hasProgress    bool
+	lastSaved      time.Time
+	complete       bool
+	synced         bool
+	skipTimes      []aniskip.SkipTime
+	skipLoaded     bool
+	skipped        map[int]bool
+	nextResults    chan nextResult
+	nextPrefetch   *nextPrefetch
+	nextReady      *nextResult
+	nextGeneration uint64
+	nextTriggered  bool
+	ended          bool
+	closeOnce      sync.Once
+}
+
+type pendingEpisode struct {
+	entryID int64
+	index   int
+	episode Episode
+	start   float64
+	malID   int
 }
 
 type nextPrefetch struct {
@@ -562,8 +573,8 @@ func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int
 	playbackCtx, cancel := context.WithCancel(s.rootCtx)
 	active := &activePlayback{
 		ctx: playbackCtx, cancel: cancel, session: session,
-		episodes: episodes, index: index, stream: stream,
-		position: start, lastSaved: time.Now(),
+		episodes: episodes, index: index, entryID: session.InitialEntryID(),
+		startPosition: start, position: start, lastSaved: time.Now(),
 		skipped:     make(map[int]bool),
 		malID:       malID,
 		nextResults: make(chan nextResult, 1),
@@ -622,7 +633,9 @@ func (s *Service) launch(run func()) bool {
 
 func (s *Service) controlPlayback(active *activePlayback) {
 	defer func() {
-		s.saveProgress(active, active.complete)
+		if active.entryID != 0 {
+			s.saveProgress(active, active.complete)
+		}
 		s.playbackMu.Lock()
 		if s.active == active {
 			s.active = nil
@@ -647,17 +660,30 @@ func (s *Service) controlPlayback(active *activePlayback) {
 
 func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 	switch event.Type {
+	case mpv.EventStartFile, mpv.EventFileLoaded, mpv.EventEndFile, mpv.EventPosition, mpv.EventDuration, mpv.EventSkip:
+		if event.EntryID == 0 || (event.EntryID != active.entryID && !active.activatePending(event.EntryID)) {
+			return
+		}
+	}
+	replacing := len(active.pending) > 0
+	switch event.Type {
 	case mpv.EventPosition:
+		if !active.loaded {
+			return
+		}
 		active.position = event.Value
-		s.autoSkip(active)
-		thresholdReached := active.duration > 0 &&
+		active.hasProgress = active.hasProgress || (event.Value >= 1 && math.Abs(event.Value-active.startPosition) >= 1)
+		if !replacing {
+			s.autoSkip(active)
+		}
+		thresholdReached := active.hasProgress && active.duration > 0 &&
 			active.position/active.duration*100 >= s.config.Sync.ThresholdPercent
 		autoNextReached := active.duration > 0 &&
 			active.position/active.duration*100 >= s.config.AutoNextThresholdPercent
-		if !active.complete && (thresholdReached || (s.config.AutoNext && autoNextReached)) {
+		if !active.complete && thresholdReached {
 			s.saveProgress(active, true)
 		}
-		if autoNextReached {
+		if !replacing && autoNextReached {
 			s.startNextPrefetch(active)
 		}
 		if !active.complete && time.Since(active.lastSaved) >= 10*time.Second {
@@ -667,32 +693,36 @@ func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 			s.queueSync(active)
 		}
 	case mpv.EventDuration:
+		if !active.loaded {
+			return
+		}
 		active.duration = event.Value
-		if event.Value > 0 && !active.skipLoaded {
+		if !replacing && event.Value > 0 && !active.skipLoaded {
 			active.skipLoaded = true
 			active.skipTimes = s.fetchSkipTimes(active.ctx, active.malID, active.episodes[active.index], event.Value)
 		}
 	case mpv.EventFileLoaded:
 		active.loaded = true
-		if active.subtitlePending && active.stream.Subtitle != "" {
-			if err := active.session.AddSubtitle(active.ctx, active.stream.Subtitle); err != nil {
-				s.logger.Printf("add subtitle: %v", err)
-			}
-		}
-		active.subtitlePending = false
 		if s.config.Sync.Trigger == "start" {
 			s.queueSync(active)
 		}
 	case mpv.EventEndFile:
+		if event.Reason == "redirect" && event.InsertID > 0 {
+			active.entryID = event.InsertID
+			return
+		}
 		if event.Reason == "error" {
 			s.invalidateStreams(active.episodes[active.index])
 		}
-		complete := event.Reason == "eof" || active.complete
-		s.saveProgress(active, complete)
-		if complete && s.config.Sync.Trigger == "eof" {
+		eof := event.Reason == "eof" && active.loaded
+		s.saveProgress(active, eof || active.complete)
+		active.entryID, active.loaded = 0, false
+		if eof && s.config.Sync.Trigger == "eof" {
 			s.queueSync(active)
 		}
-		if complete {
+		if replacing || !eof {
+			s.cancelNextPrefetch(active)
+		} else {
 			if s.config.AutoNext {
 				active.ended = true
 				s.startNextPrefetch(active)
@@ -708,7 +738,9 @@ func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 		s.cancelNextPrefetch(active)
 		s.navigate(active, -1, true)
 	case mpv.EventSkip:
-		s.manualSkip(active)
+		if !replacing {
+			s.manualSkip(active)
+		}
 	case mpv.EventShutdown:
 		active.cancel()
 	}
@@ -1008,12 +1040,16 @@ func (p *activePlayback) stop() {
 }
 
 func (s *Service) navigate(active *activePlayback, delta int, saveCurrent bool) {
-	target := active.index + delta
+	index := active.index
+	if n := len(active.pending); n > 0 {
+		index = active.pending[n-1].index
+	}
+	target := index + delta
 	if target < 0 || target >= len(active.episodes) {
 		_ = active.session.ShowText(active.ctx, "No adjacent episode available")
 		return
 	}
-	if saveCurrent && !active.complete {
+	if saveCurrent && active.entryID != 0 && !active.complete {
 		s.saveProgress(active, false)
 	}
 	episode := active.episodes[target]
@@ -1036,19 +1072,40 @@ func (s *Service) navigate(active *activePlayback, delta int, saveCurrent bool) 
 
 func (s *Service) loadEpisode(active *activePlayback, episode Episode, stream mpv.Stream, start float64, malID int) error {
 	s.logger.Printf("stream served provider=%s media_id=%d episode=%d", episode.Provider, episode.MediaID, episode.Number)
-	if err := active.session.Load(active.ctx, stream, episode.Title, start); err != nil {
+	entryID, err := active.session.Load(active.ctx, stream, episode.Title, start)
+	if err != nil {
 		s.invalidateStreams(episode)
 		return err
 	}
-	active.index = episodeIndex(active.episodes, episode.Number)
-	active.episodes[active.index] = episode
-	active.stream = stream
-	active.position = start
+	active.pending = append(active.pending, pendingEpisode{
+		entryID: entryID, index: episodeIndex(active.episodes, episode.Number),
+		episode: episode, start: start, malID: malID,
+	})
+	return nil
+}
+
+func (active *activePlayback) activatePending(entryID int64) bool {
+	for i, pending := range active.pending {
+		if pending.entryID == entryID {
+			// mpv can replace a queued entry without ever starting it.
+			active.pending = active.pending[i+1:]
+			active.activateEpisode(pending)
+			return true
+		}
+	}
+	return false
+}
+
+func (active *activePlayback) activateEpisode(pending pendingEpisode) {
+	active.entryID = pending.entryID
+	active.index = pending.index
+	active.episodes[active.index] = pending.episode
+	active.startPosition, active.position = pending.start, pending.start
 	active.duration = 0
+	active.hasProgress = false
 	active.loaded = false
-	active.malID = malID
+	active.malID = pending.malID
 	active.lastSaved = time.Now()
-	active.subtitlePending = stream.Subtitle != ""
 	active.skipTimes = nil
 	active.skipLoaded = false
 	active.skipped = make(map[int]bool)
@@ -1057,7 +1114,6 @@ func (s *Service) loadEpisode(active *activePlayback, episode Episode, stream mp
 	active.nextTriggered = false
 	active.ended = false
 	active.nextGeneration++
-	return nil
 }
 
 func (s *Service) mediaMALID(ctx context.Context, episode Episode) int {
@@ -1554,7 +1610,7 @@ func (s *Service) resumePosition(ctx context.Context, episode Episode) float64 {
 
 func (s *Service) saveProgress(active *activePlayback, complete bool) {
 	active.complete = complete
-	if s.state == nil || active.index < 0 || active.index >= len(active.episodes) {
+	if (!complete && !active.hasProgress) || s.state == nil || active.index < 0 || active.index >= len(active.episodes) {
 		return
 	}
 	episode := active.episodes[active.index]
