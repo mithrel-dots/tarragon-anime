@@ -61,7 +61,10 @@ func testLiveMyStream(t *testing.T, mediaID int, aliases []string, number int) {
 			if (stream.Subtitle != "") != (mode == "sub") {
 				t.Fatal("incorrect subtitle selection")
 			}
-			body, _, err := fetch(ctx, http.DefaultClient, http.MethodGet, stream.URL, "", nil)
+			if client.assets == nil {
+				t.Fatal("AnimeFlix has no playback listener")
+			}
+			body, err := providertest.ReadPlaybackAsset(ctx, client.assets.baseURL, stream.URL, "master.m3u8")
 			if err != nil || strings.Count(string(body), "#EXT-X-MEDIA:") != 1 {
 				t.Fatalf("local master: %v", err)
 			}

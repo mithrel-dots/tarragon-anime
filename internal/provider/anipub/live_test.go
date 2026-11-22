@@ -4,9 +4,10 @@ package anipub
 
 import (
 	"context"
-	"io"
+	"errors"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"tarragon-anime/internal/browser"
+	"tarragon-anime/internal/provider/netguard"
 	"tarragon-anime/internal/provider/providertest"
 )
 
@@ -140,7 +142,7 @@ func checkTranslation(t *testing.T, ctx context.Context, client *Client, stream 
 	} else if stream.Subtitle != "" {
 		t.Fatal("dubbed stream carries a subtitle track")
 	}
-	master, _, err := client.resource(ctx, stream.URL, nil)
+	master, err := readPublishedAsset(ctx, client, stream.URL, "stream.m3u8")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +151,63 @@ func checkTranslation(t *testing.T, ctx context.Context, client *Client, stream 
 			t.Fatalf("%s stream selected %q audio, want %q", mode, match[1], want)
 		}
 		t.Logf("selected separate %s audio", match[1])
+	}
+}
+
+func readPublishedAsset(ctx context.Context, client *Client, endpoint, filename string) ([]byte, error) {
+	client.proxyMu.Lock()
+	proxy := client.proxy
+	client.proxyMu.Unlock()
+	if proxy == nil {
+		return nil, errors.New("AniPub has no playback listener")
+	}
+	return providertest.ReadPlaybackAsset(ctx, proxy.PlaybackOrigin(), endpoint, filename)
+}
+
+func TestLocalPlaybackMaster(t *testing.T) {
+	client := NewClient(nil)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,LANGUAGE=\"en\",URI=\"audio.m3u8\"\n"
+	endpoint, err := client.publish(ctx, map[string]string{
+		"stream.m3u8": master,
+		"audio.m3u8":  "#EXTM3U\n",
+		"subtitle":    "WEBVTT\n",
+	}, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkTranslation(t, ctx, client, Stream{URL: endpoint}, "dub")
+	if body, err := readPublishedAsset(ctx, client, endpoint, "stream.m3u8"); err != nil || string(body) != master {
+		t.Fatalf("published master = %q, error = %v", body, err)
+	}
+	subtitle := strings.TrimSuffix(endpoint, "stream.m3u8") + "subtitle"
+	if body, err := readPublishedAsset(ctx, client, subtitle, "subtitle"); err != nil || string(body) != "WEBVTT\n" {
+		t.Fatalf("published subtitle = %q, error = %v", body, err)
+	}
+
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request to a non-owned listener")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	path := strings.TrimPrefix(endpoint, client.proxy.PlaybackOrigin())
+	for _, dest := range []string{other.URL + path, strings.TrimSuffix(endpoint, "stream.m3u8") + "audio.m3u8"} {
+		if _, err := readPublishedAsset(ctx, client, dest, "stream.m3u8"); err == nil {
+			t.Fatalf("accepted non-master destination %q", dest)
+		}
+	}
+	if _, _, err := client.resource(ctx, endpoint, nil); !errors.Is(err, netguard.ErrDestination) {
+		t.Fatalf("upstream client should reject the local master: %v", err)
+	}
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+path, http.StatusFound)
+	}))
+	defer redirect.Close()
+	if _, err := providertest.ReadPlaybackAsset(ctx, redirect.URL, redirect.URL+path, "stream.m3u8"); err == nil {
+		t.Fatal("playback master reader accepted a redirect")
 	}
 }
 
@@ -202,14 +261,9 @@ func TestLiveBlackCloverSeason2Premiere(t *testing.T) {
 	if streams[0].Source != "native" || streams[0].Subtitle == "" {
 		t.Fatal("expected native resolution with full English subtitles")
 	}
-	subtitle, err := (&http.Client{Timeout: 20 * time.Second}).Get(streams[0].Subtitle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer subtitle.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(subtitle.Body, maxBody))
-	if err != nil || subtitle.StatusCode != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(string(body)), "WEBVTT") || !strings.Contains(string(body), "-->") {
-		t.Fatalf("English subtitle track is not readable WebVTT: status=%d, err=%v", subtitle.StatusCode, err)
+	subtitle, err := readPublishedAsset(ctx, client, streams[0].Subtitle, "subtitle")
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(subtitle)), "WEBVTT") || !strings.Contains(string(subtitle), "-->") {
+		t.Fatalf("English subtitle track is not readable WebVTT: %v", err)
 	}
 	providertest.CheckMedia(t, ctx, streams[0])
 }
