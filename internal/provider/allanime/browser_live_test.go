@@ -16,6 +16,7 @@ import (
 
 	"tarragon-anime/internal/browser"
 	"tarragon-anime/internal/mpv"
+	"tarragon-anime/internal/provider/providertest"
 )
 
 // liveResolver matches the daemon's automatic clearance workflow. Set
@@ -263,6 +264,7 @@ func probeHandoff(ctx context.Context, t *testing.T, stream Stream) {
 	if seconds < minEpisodeSeconds {
 		t.Fatalf("handoff duration = %.1fs, want a full episode; a decoy asset was selected:\n%s", seconds, report)
 	}
+	t.Attr(providertest.MediaVerified, "true")
 	t.Logf("handoff verified: %.0fs of video", seconds)
 }
 

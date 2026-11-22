@@ -2,9 +2,12 @@ package main
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestSummaryCountsLeafChecksAndNeverPassesSkippedOrMissingTests(t *testing.T) {
@@ -29,6 +32,75 @@ func TestSummaryCountsLeafChecksAndNeverPassesSkippedOrMissingTests(t *testing.T
 				t.Fatalf("summary = %s %d/%d/%d", status, passed, failed, skipped)
 			}
 		})
+	}
+}
+
+func TestReportRequiresEverySelectedPlaybackCheck(t *testing.T) {
+	for _, tt := range []struct {
+		name, missing, unverified string
+		want                      []string
+	}{
+		{
+			name:    "missing slime test",
+			missing: "TestLiveMyStreamSlimeSeason4",
+			want:    []string{"| animeflix | INCOMPLETE | 2 |", "TestLiveMyStreamSlimeSeason4/sub: check missing"},
+		},
+		{
+			name:    "missing slime dub leaf",
+			missing: "TestLiveMyStreamSlimeSeason4/dub",
+			want:    []string{"| animeflix | INCOMPLETE | 3 |", "TestLiveMyStreamSlimeSeason4/dub: check missing"},
+		},
+		{
+			name:       "missing media verification",
+			unverified: "TestLiveAnimePahe",
+			want:       []string{"| animepahe | INCOMPLETE | 1 |", "TestLiveAnimePahe: media verification missing"},
+		},
+		{
+			name: "complete",
+			want: []string{"| anipub | PASS | 6 |", "| animeflix | PASS | 4 |", "| allanime | PASS | 3 |", "| animepahe | PASS | 1 |", "| anineko | PASS | 5 |"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			results := newResults()
+			for _, provider := range providers {
+				pkg := packagePrefix + provider.name
+				for _, name := range provider.checks {
+					if name == tt.missing || strings.HasPrefix(name, tt.missing+"/") {
+						continue
+					}
+					if name != tt.unverified {
+						consume(results, event{Action: "output", Package: pkg, Test: name, Output: "=== ATTR  " + name + " " + providertest.MediaVerified + " true\n"})
+					}
+					consume(results, event{Action: "pass", Package: pkg, Test: name})
+				}
+				consume(results, event{Action: "pass", Package: pkg})
+			}
+			var output strings.Builder
+			wantOK := tt.missing == "" && tt.unverified == ""
+			if ok := report(&output, results, time.Unix(0, 0), nil); ok != wantOK {
+				t.Fatalf("report success = %t, want %t:\n%s", ok, wantOK, output.String())
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(output.String(), want) {
+					t.Fatalf("missing %q in report:\n%s", want, output.String())
+				}
+			}
+		})
+	}
+}
+
+func TestLiveSelectorMatchesRequiredTests(t *testing.T) {
+	selector := regexp.MustCompile(liveSelector())
+	for _, provider := range providers {
+		for _, name := range provider.checks {
+			root, _, _ := strings.Cut(name, "/")
+			if !selector.MatchString(root) {
+				t.Errorf("selector misses %s / %s", provider.name, root)
+			}
+		}
+	}
+	if selector.MatchString("TestLiveMyStreamApothecaryDiaries") {
+		t.Error("selector includes a live test outside the smoke suite")
 	}
 }
 

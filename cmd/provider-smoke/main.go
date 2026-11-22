@@ -11,15 +11,66 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"tarragon-anime/internal/provider/providertest"
 )
 
 const packagePrefix = "tarragon-anime/internal/provider/"
-const liveTests = "^(TestLiveNativeStreams|TestLiveStreams|TestLiveMyStream|TestLiveMyStreamSlimeSeason4|TestLiveAnimePahe|TestLiveBrowserStreamsAcrossTitles)$"
+const slime = "That_Time_I_Got_Reincarnated_as_a_Slime_Season_4"
 
-var providers = []string{"anipub", "animeflix", "allanime", "animepahe", "anineko"}
+// Required playback leaves, using the names emitted by go test -json.
+var providers = []struct {
+	name   string
+	checks []string
+}{
+	{"anipub", []string{
+		"TestLiveNativeStreams/" + slime + "/sub",
+		"TestLiveNativeStreams/" + slime + "/dub",
+		"TestLiveNativeStreams/Frieren:_Beyond_Journey's_End/sub",
+		"TestLiveNativeStreams/Frieren:_Beyond_Journey's_End/dub",
+		"TestLiveNativeStreams/Cowboy_Bebop/sub",
+		"TestLiveNativeStreams/Cowboy_Bebop/dub",
+	}},
+	{"animeflix", []string{
+		"TestLiveMyStream/sub",
+		"TestLiveMyStream/dub",
+		"TestLiveMyStreamSlimeSeason4/sub",
+		"TestLiveMyStreamSlimeSeason4/dub",
+	}},
+	{"allanime", []string{
+		"TestLiveBrowserStreamsAcrossTitles/Frieren",
+		"TestLiveBrowserStreamsAcrossTitles/Steins;Gate",
+		"TestLiveBrowserStreamsAcrossTitles/Cowboy_Bebop",
+	}},
+	{"animepahe", []string{"TestLiveAnimePahe"}},
+	{"anineko", []string{
+		"TestLiveStreams/One_Piece/sub",
+		"TestLiveStreams/One_Piece/dub",
+		"TestLiveStreams/" + slime + "/sub",
+		"TestLiveStreams/" + slime + "/dub",
+		"TestLiveStreams/" + slime + "/sub/latest",
+	}},
+}
+
+func liveSelector() string {
+	roots := make(map[string]bool)
+	for _, provider := range providers {
+		for _, name := range provider.checks {
+			root, _, _ := strings.Cut(name, "/")
+			roots[root] = true
+		}
+	}
+	var tests []string
+	for root := range roots {
+		tests = append(tests, regexp.QuoteMeta(root))
+	}
+	sort.Strings(tests)
+	return "^(" + strings.Join(tests, "|") + ")$"
+}
 
 type event struct {
 	Action, Package, Test, Output string
@@ -27,21 +78,23 @@ type event struct {
 }
 
 type check struct {
-	action string
-	output string
+	action        string
+	output        string
+	mediaVerified bool
 }
 
 type result struct {
-	action  string
-	elapsed float64
-	checks  map[string]*check
-	output  string
+	action   string
+	elapsed  float64
+	checks   map[string]*check
+	expected []string
+	output   string
 }
 
 func newResults() map[string]*result {
 	results := make(map[string]*result)
-	for _, name := range providers {
-		results[name] = &result{checks: make(map[string]*check)}
+	for _, provider := range providers {
+		results[provider.name] = &result{checks: make(map[string]*check), expected: provider.checks}
 	}
 	return results
 }
@@ -72,6 +125,9 @@ func consume(results map[string]*result, e event) {
 		r.checks[e.Test] = c
 	}
 	c.output = tail(c.output + e.Output)
+	if e.Action == "output" && e.Output == "=== ATTR  "+e.Test+" "+providertest.MediaVerified+" true\n" {
+		c.mediaVerified = true
+	}
 	if e.Action == "pass" || e.Action == "fail" || e.Action == "skip" {
 		c.action = e.Action
 	}
@@ -82,6 +138,11 @@ func consume(results map[string]*result, e event) {
 func (r *result) leaves() []string {
 	var names []string
 	for name := range r.checks {
+		// Go also uses slashes within subtest names, e.g. /sub and /sub/latest.
+		if slices.Contains(r.expected, name) {
+			names = append(names, name)
+			continue
+		}
 		parent := false
 		for other := range r.checks {
 			if strings.HasPrefix(other, name+"/") {
@@ -95,6 +156,20 @@ func (r *result) leaves() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func (r *result) missingChecks() []string {
+	var missing []string
+	for _, name := range r.expected {
+		c := r.checks[name]
+		switch {
+		case c == nil:
+			missing = append(missing, name+": check missing")
+		case c.action == "pass" && !c.mediaVerified:
+			missing = append(missing, name+": media verification missing")
+		}
+	}
+	return missing
 }
 
 func (r *result) summary() (status string, passed, failed, skipped int) {
@@ -115,6 +190,8 @@ func (r *result) summary() (status string, passed, failed, skipped int) {
 		status = "INCOMPLETE"
 	case r.action != "pass" || passed == 0:
 		status = "ERROR"
+	case len(r.missingChecks()) > 0:
+		status = "INCOMPLETE"
 	default:
 		status = "PASS"
 	}
@@ -151,15 +228,17 @@ func report(w io.Writer, results map[string]*result, started time.Time, runErr e
 	fmt.Fprintln(w, "\n| Provider | Result | Passed | Failed | Skipped | Seconds |")
 	fmt.Fprintln(w, "| --- | --- | ---: | ---: | ---: | ---: |")
 	ok := runErr == nil
-	for _, name := range providers {
+	for _, provider := range providers {
+		name := provider.name
 		r := results[name]
 		status, passed, failed, skipped := r.summary()
 		ok = ok && status == "PASS"
 		fmt.Fprintf(w, "| %s | %s | %d | %d | %d | %.1f |\n", name, status, passed, failed, skipped, r.elapsed)
 	}
 	if !ok {
-		fmt.Fprintln(w, "\n## Failures and skipped checks")
-		for _, name := range providers {
+		fmt.Fprintln(w, "\n## Failures, skipped and missing checks")
+		for _, provider := range providers {
+			name := provider.name
 			r := results[name]
 			status, _, _, _ := r.summary()
 			if status == "PASS" {
@@ -170,6 +249,12 @@ func report(w io.Writer, results map[string]*result, started time.Time, runErr e
 				c := r.checks[test]
 				if c.action != "pass" {
 					fmt.Fprintf(w, "\n- **%s / %s:** %s\n", name, test, diagnostic(c.output))
+					shown = true
+				}
+			}
+			if status == "INCOMPLETE" && r.action == "pass" {
+				for _, missing := range r.missingChecks() {
+					fmt.Fprintf(w, "\n- **%s / %s**\n", name, missing)
 					shown = true
 				}
 			}
@@ -194,9 +279,9 @@ func run() int {
 	}
 	started := time.Now()
 	results := newResults()
-	args := []string{"test", "-json", "-tags=live", "-count=1", "-p=1", "-timeout=" + timeout.String(), "-run", liveTests}
-	for _, name := range providers {
-		args = append(args, "./internal/provider/"+name)
+	args := []string{"test", "-json", "-tags=live", "-count=1", "-p=1", "-timeout=" + timeout.String(), "-run", liveSelector()}
+	for _, provider := range providers {
+		args = append(args, "./internal/provider/"+provider.name)
 	}
 	cmd := exec.Command("go", args...)
 	cmd.Env = append(os.Environ(), "ANIME_LIVE_MEDIA=1")

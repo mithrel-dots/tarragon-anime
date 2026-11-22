@@ -133,9 +133,10 @@ the other providers also decode a frame with headless mpv. AllAnime may open a
 browser clearance window. No watch progress is written.
 
 The report includes pass/fail/skip counts, elapsed time, and failure details;
-signed URLs are omitted. Skipped or missing checks never count as a healthy
-provider. Exit status is nonzero for failed or incomplete runs, making this
-suitable for manual checks or CI. Upstream outages are reported as failures.
+signed URLs are omitted. A provider passes only when all required title and
+mode checks pass and confirm media verification. Exit status is nonzero for
+failed or incomplete runs, making this suitable for manual checks or CI.
+Upstream outages are reported as failures.
 Allow several minutes; `just smoke-providers -timeout 5m` adjusts the per-provider
 timeout (default 15 minutes). The optional output file is overwritten.
 

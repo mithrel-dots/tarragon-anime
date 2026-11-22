@@ -1,6 +1,5 @@
 //go:build live
 
-// Package providertest contains opt-in checks of real provider playback.
 package providertest
 
 import (
@@ -91,6 +90,7 @@ func CheckMedia(t *testing.T, ctx context.Context, stream provider.Stream) {
 				if !loaded || event.Reason != "eof" {
 					t.Fatalf("mpv decode failed: loaded=%t reason=%s error=%s", loaded, event.Reason, event.Error)
 				}
+				t.Attr(MediaVerified, "true")
 				t.Logf("verified %.0fs of audio/video and decoded a frame with mpv", seconds)
 				return
 			}

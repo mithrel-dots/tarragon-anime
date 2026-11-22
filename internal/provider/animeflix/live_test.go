@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarragon-anime/internal/provider/providertest"
 )
 
 func TestLiveMyStream(t *testing.T) {
@@ -89,6 +91,7 @@ func testLiveMyStream(t *testing.T, mediaID int, aliases []string, number int) {
 			if mode == "sub" && !strings.Contains(string(output), "(webvtt) [external]") {
 				t.Fatalf("mpv did not load WebVTT subtitles: %s", output)
 			}
+			t.Attr(providertest.MediaVerified, "true")
 			t.Logf("mpv decoded a video frame with %s audio; subtitles=%t", language, mode == "sub")
 		})
 	}
