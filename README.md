@@ -2,6 +2,13 @@
 
 Anime playback for Tarragon with AniList metadata and mpv.
 
+## AniList sync after upgrading
+
+Your local watch history is retained. Older queued updates with no verifiable
+owner stay on disk and are never uploaded. Pending updates stay tied to the
+credential that queued them until its AniList account is verified. A replacement
+sign-in can retry verified updates only for the same AniList account.
+
 ## Playback without Chromium
 
 Set the following in `~/.config/tarragon/anime.toml` (or
