@@ -62,7 +62,7 @@ func command(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Opening AniList sign-in:\n%s\n", url)
+		fmt.Println("Opening AniList sign-in")
 		return openBrowser{}.Open(url)
 	case "auth":
 		if len(args) != 2 {
@@ -72,11 +72,7 @@ func command(args []string) error {
 		if err != nil {
 			return err
 		}
-		token, err := store.ParseCallback(args[1])
-		if err != nil {
-			return err
-		}
-		if err := store.Save(token); err != nil {
+		if err := store.CompleteAuthorization(args[1]); err != nil {
 			return err
 		}
 		fmt.Printf("AniList sign-in complete; token stored at %s\n", store.Path())
@@ -120,8 +116,8 @@ func tokenStore() (*auth.Store, error) {
 type openBrowser struct{}
 
 func (openBrowser) Open(url string) error {
+	// xdg-open may echo the OAuth URL, which contains the state.
 	cmd := exec.Command("xdg-open", url)
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("run xdg-open: %w", err)
 	}

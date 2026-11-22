@@ -69,7 +69,6 @@ type skipClient interface {
 // token is saved, without restarting the plugin.
 type tokenStore interface {
 	Token() (string, error)
-	Save(string) error
 	Delete() error
 	AuthorizationURL(string) (string, error)
 }
@@ -246,7 +245,7 @@ func (s *Service) Account(ctx context.Context) string {
 	return s.accountName
 }
 
-// Logout removes the stored AniList token.
+// Logout cancels pending AniList sign-in and removes the stored token.
 func (s *Service) Logout(context.Context) error {
 	if s.tokens == nil {
 		return fmt.Errorf("AniList sign-in is unavailable")

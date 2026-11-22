@@ -58,55 +58,61 @@ func (s *Store) AuthorizationURL(clientID string) (string, error) {
 	return authorizeEndpoint + "?" + query.Encode(), nil
 }
 
-// ParseCallback validates and consumes the pending state before extracting the
-// access token. AniList returns tokens in the fragment, while some URI handlers
-// deliver the fragment as query parameters.
-func (s *Store) ParseCallback(raw string) (string, error) {
+// CompleteAuthorization validates a callback, consumes its pending state, and
+// saves the token under the same lock used by logout.
+func (s *Store) CompleteAuthorization(raw string) error {
+	lock, err := s.lockAuthorizationState()
+	if err != nil {
+		return err
+	}
+	defer unlockAuthorizationState(lock)
+
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return "", fmt.Errorf("parse callback URI: %w", err)
+		return errors.New("invalid callback URI")
 	}
 	if parsed.Scheme != Scheme {
-		return "", fmt.Errorf("unexpected callback scheme %q", parsed.Scheme)
+		return errors.New("unexpected callback scheme")
 	}
 	if parsed.Host != "auth" || parsed.Path != "" || parsed.User != nil {
-		return "", fmt.Errorf("unexpected callback authority or path %q", parsed.Host+parsed.EscapedPath())
+		return errors.New("unexpected callback authority or path")
+	}
+	// Some URI handlers deliver the fragment as query parameters.
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return errors.New("invalid callback query")
 	}
 	fragment, err := url.ParseQuery(parsed.Fragment)
 	if err != nil {
-		return "", fmt.Errorf("parse callback fragment: %w", err)
+		return errors.New("invalid callback fragment")
 	}
-	returnedState, err := callbackValue(parsed.Query(), fragment, "state")
+	returnedState, err := callbackValue(query, fragment, "state")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if returnedState == "" {
-		return "", errors.New("callback did not contain OAuth state")
+		return errors.New("callback did not contain OAuth state")
 	}
 	if err := s.consumeAuthorizationState(returnedState); err != nil {
-		return "", err
+		return err
 	}
 
-	if message, err := callbackValue(parsed.Query(), fragment, "error"); err != nil {
-		return "", err
+	if message, err := callbackValue(query, fragment, "error"); err != nil {
+		return err
 	} else if message != "" {
-		description, err := callbackValue(parsed.Query(), fragment, "error_description")
-		if err != nil {
-			return "", err
+		if _, err := callbackValue(query, fragment, "error_description"); err != nil {
+			return err
 		}
-		if description != "" {
-			return "", fmt.Errorf("AniList denied authorization: %s: %s", message, description)
-		}
-		return "", fmt.Errorf("AniList denied authorization: %s", message)
+		return errors.New("AniList denied authorization")
 	}
-	token, err := callbackValue(parsed.Query(), fragment, "access_token")
+	token, err := callbackValue(query, fragment, "access_token")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if token == "" {
-		return "", errors.New("callback did not contain an access token")
+		return errors.New("callback did not contain an access token")
 	}
-	return token, nil
+	return s.saveToken(token)
 }
 
 // Store persists the access token with owner-only permissions and reloads it
@@ -180,11 +186,6 @@ func (s *Store) saveAuthorizationState(state string, expires time.Time) error {
 
 func (s *Store) consumeAuthorizationState(returnedState string) error {
 	statePath := s.authorizationStatePath()
-	lock, err := s.lockAuthorizationState()
-	if err != nil {
-		return err
-	}
-	defer unlockAuthorizationState(lock)
 	info, err := os.Stat(statePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -276,13 +277,10 @@ func (s *Store) Token() (string, error) {
 	return s.token, nil
 }
 
-func (s *Store) Save(token string) error {
+func (s *Store) saveToken(token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return errors.New("refusing to store an empty AniList token")
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return fmt.Errorf("create token directory: %w", err)
 	}
 	temporary, err := os.CreateTemp(filepath.Dir(s.path), ".token-*")
 	if err != nil {
@@ -310,7 +308,18 @@ func (s *Store) Save(token string) error {
 	return nil
 }
 
+// Delete cancels pending authorization and removes the stored token.
 func (s *Store) Delete() error {
+	lock, err := s.lockAuthorizationState()
+	if err != nil {
+		return err
+	}
+	defer unlockAuthorizationState(lock)
+
+	// Remove state first so an old callback cannot recreate a deleted token.
+	if err := os.Remove(s.authorizationStatePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove pending OAuth state: %w", err)
+	}
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove AniList token: %w", err)
 	}
