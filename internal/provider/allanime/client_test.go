@@ -71,9 +71,10 @@ func TestSearchReadsMetadataNatively(t *testing.T) {
 
 func TestMatchChecksAniListIDsAcrossAliases(t *testing.T) {
 	const (
-		unknown  = `{"_id":"fallback","name":"Frieren"}`
-		conflict = `{"_id":"fallback","name":"Frieren","aniListId":99}`
-		exact    = `{"_id":"exact","name":"Unrelated title","aniListId":"154587"}`
+		unknown          = `{"_id":"fallback","name":"Frieren"}`
+		conflict         = `{"_id":"fallback","name":"Frieren","aniListId":99}`
+		exact            = `{"_id":"exact","name":"Unrelated title","aniListId":"154587"}`
+		exactForFallback = `{"_id":"fallback","name":"Frieren","aniListId":154587}`
 	)
 	for _, tt := range []struct {
 		name, first, second, want string
@@ -86,6 +87,11 @@ func TestMatchChecksAniListIDsAcrossAliases(t *testing.T) {
 		{name: "conflict in later alias", first: unknown, second: conflict},
 		{name: "conflicting id stays rejected", first: conflict, second: unknown},
 		{name: "unknown title in later alias", second: unknown, want: "fallback"},
+		{name: "exact followed by conflict in one result", first: exactForFallback + "," + conflict},
+		{name: "conflict followed by exact in one result", first: conflict + "," + exactForFallback},
+		{name: "exact followed by conflict across aliases", first: exactForFallback, second: conflict},
+		{name: "conflict followed by exact across aliases", first: conflict, second: exactForFallback},
+		{name: "distinct exact match survives", first: exactForFallback + "," + exact, second: conflict, want: "exact"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

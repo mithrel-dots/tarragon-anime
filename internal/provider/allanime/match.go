@@ -17,6 +17,7 @@ func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, trans
 	queries := uniqueAliases(aliases)
 	titleMatches := make(map[string]Anime)
 	conflicts := make(map[string]bool)
+	var exactMatches []Anime
 	for _, query := range queries {
 		results, err := c.Search(ctx, query, translation)
 		if err != nil {
@@ -25,7 +26,8 @@ func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, trans
 		for _, candidate := range results {
 			if candidate.AniListID != 0 {
 				if candidate.AniListID == mediaID {
-					return candidate, nil
+					exactMatches = append(exactMatches, candidate)
+					continue
 				}
 				conflicts[candidate.ID] = true
 				delete(titleMatches, candidate.ID)
@@ -34,6 +36,15 @@ func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, trans
 			if !conflicts[candidate.ID] && matchesAlias(candidate, queries) {
 				titleMatches[candidate.ID] = candidate
 			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Anime{}, err
+	}
+	// A later alias can report a conflicting AniList ID for an exact hit.
+	for _, candidate := range exactMatches {
+		if !conflicts[candidate.ID] {
+			return candidate, nil
 		}
 	}
 	if len(titleMatches) == 1 {

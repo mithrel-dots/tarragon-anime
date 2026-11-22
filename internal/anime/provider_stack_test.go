@@ -113,8 +113,10 @@ func TestPlaybackFallsBackWhenProviderCatalogueFails(t *testing.T) {
 
 func TestResolveProviderRematchesLegacyAllAnimeMapping(t *testing.T) {
 	state := newMemoryState()
-	if err := state.SaveProviderMapping(t.Context(), 154587, "allanime", "legacy-show"); err != nil {
-		t.Fatal(err)
+	for _, key := range []string{"allanime", "allanime:v2"} {
+		if err := state.SaveProviderMapping(t.Context(), 154587, key, "legacy-show"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var calls atomic.Int32
 	service := NewServiceWithProviders(nil, map[string]provider.Client{

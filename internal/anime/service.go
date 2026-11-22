@@ -1404,7 +1404,7 @@ func (s *Service) resolveProvider(ctx context.Context, media anilist.Media, name
 	mappingKey := name
 	if name == "allanime" {
 		// Older entries may have been matched despite a conflicting AniList ID.
-		mappingKey = "allanime:v2"
+		mappingKey = "allanime:v3"
 	}
 	if s.state != nil {
 		providerID, found, err := s.state.ProviderMapping(ctx, mediaID, mappingKey)
