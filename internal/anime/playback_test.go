@@ -227,10 +227,15 @@ type memoryState struct {
 	mappings map[int]map[string]string
 	progress map[[2]int]store.Progress
 	media    map[int]store.MediaInfo
-	queue    []store.SyncItem
+	queue    []queuedSync
 	nextID   int64
 	failures []string
 	enqueue  error
+}
+
+type queuedSync struct {
+	store.SyncItem
+	credential string
 }
 
 func newMemoryState() *memoryState {
@@ -305,26 +310,36 @@ func (s *memoryState) ResumeEntries(_ context.Context, _ int) ([]store.ResumeEnt
 	return entries, nil
 }
 
-func (s *memoryState) EnqueueSync(_ context.Context, mediaID, episode int) error {
+func (s *memoryState) EnqueueSync(_ context.Context, credential string, mediaID, episode int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.enqueue != nil {
 		return s.enqueue
 	}
-	for _, item := range s.queue {
-		if item.MediaID == mediaID && item.Episode == episode {
-			return nil
+	for i, item := range s.queue {
+		if item.credential == credential && item.MediaID == mediaID {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			break
 		}
 	}
 	s.nextID++
-	s.queue = append(s.queue, store.SyncItem{ID: s.nextID, MediaID: mediaID, Episode: episode})
+	s.queue = append(s.queue, queuedSync{
+		SyncItem:   store.SyncItem{ID: s.nextID, MediaID: mediaID, Episode: episode},
+		credential: credential,
+	})
 	return nil
 }
 
-func (s *memoryState) PendingSyncs(_ context.Context, _ int) ([]store.SyncItem, error) {
+func (s *memoryState) PendingSyncs(_ context.Context, credential string, _ int) ([]store.SyncItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]store.SyncItem(nil), s.queue...), nil
+	var items []store.SyncItem
+	for _, item := range s.queue {
+		if item.credential == credential {
+			items = append(items, item.SyncItem)
+		}
+	}
+	return items, nil
 }
 
 func (s *memoryState) DeleteSync(_ context.Context, id int64) error {
@@ -340,10 +355,16 @@ func (s *memoryState) DeleteSync(_ context.Context, id int64) error {
 	return nil
 }
 
-func (s *memoryState) RecordSyncFailure(_ context.Context, _ int64, reason string) error {
+func (s *memoryState) RecordSyncFailure(_ context.Context, id int64, reason string) error {
 	s.mu.Lock()
-	s.failures = append(s.failures, reason)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	for i := range s.queue {
+		if s.queue[i].ID == id {
+			s.queue[i].Attempts++
+			s.failures = append(s.failures, reason)
+			break
+		}
+	}
 	return nil
 }
 

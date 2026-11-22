@@ -76,13 +76,13 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 		t.Fatalf("MediaProgress() = %#v, %v", progress, found)
 	}
 
-	if err := state.EnqueueSync(t.Context(), 1, 4); err != nil {
+	if err := state.EnqueueSync(t.Context(), "first", 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.EnqueueSync(t.Context(), 1, 4); err != nil {
+	if err := state.EnqueueSync(t.Context(), "first", 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	items, err := state.PendingSyncs(t.Context(), 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.RecordSyncFailure(t.Context(), items[0].ID, "offline"); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,12 +102,51 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.DeleteSync(t.Context(), items[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 0 {
 		t.Fatalf("PendingSyncs() after delete = %#v", items)
+	}
+}
+
+func TestSyncQueueReplacesIntentByCredentialAndTitle(t *testing.T) {
+	state, err := Open(filepath.Join(t.TempDir(), "anime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	ctx := t.Context()
+	if err := state.EnqueueSync(ctx, "first", 1, 8); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := state.PendingSyncs(ctx, "first", 10)
+	if err != nil || len(stale) != 1 {
+		t.Fatalf("initial intent = %#v, %v", stale, err)
+	}
+	if err := state.RecordSyncFailure(ctx, stale[0].ID, "offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnqueueSync(ctx, "second", 1, 9); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnqueueSync(ctx, "first", 1, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := state.RecordSyncFailure(ctx, stale[0].ID, "stale failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.DeleteSync(ctx, stale[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	for credential, episode := range map[string]int{"first": 3, "second": 9} {
+		items, err := state.PendingSyncs(ctx, credential, 10)
+		if err != nil || len(items) != 1 || items[0].Episode != episode || items[0].Attempts != 0 || items[0].ID == stale[0].ID {
+			t.Fatalf("pending for %s = %#v, %v; want fresh intent for episode %d", credential, items, err, episode)
+		}
 	}
 }
 
@@ -309,19 +348,23 @@ func TestMigrateDeployedV2PreservesData(t *testing.T) {
 	if len(entries) != 1 || entries[0].Title != "Migrated" || entries[0].Episode != 7 {
 		t.Fatalf("ResumeEntries() = %#v", entries)
 	}
-	items, err := state.PendingSyncs(t.Context(), 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || items[0].Episode != 7 || items[0].Attempts != 2 {
-		t.Fatalf("PendingSyncs() = %#v", items)
+	if len(items) != 0 {
+		t.Fatalf("PendingSyncs() claimed legacy rows: %#v", items)
 	}
+	var item SyncItem
+	var updatedAt int64
 	var lastError string
-	if err := state.db.QueryRowContext(t.Context(), `SELECT last_error FROM sync_queue`).Scan(&lastError); err != nil {
+	if err := state.db.QueryRowContext(t.Context(), `
+		SELECT id, anilist_id, episode, attempts, last_error, updated_at FROM unowned_sync_queue`,
+	).Scan(&item.ID, &item.MediaID, &item.Episode, &item.Attempts, &lastError, &updatedAt); err != nil {
 		t.Fatal(err)
 	}
-	if lastError != "offline" {
-		t.Fatalf("last_error = %q, want offline", lastError)
+	if item != (SyncItem{ID: 1, MediaID: 20, Episode: 7, Attempts: 2}) || lastError != "offline" || updatedAt != 400 {
+		t.Fatalf("unowned update = %#v, %q, %d", item, lastError, updatedAt)
 	}
 	if err := state.Close(); err != nil {
 		t.Fatal(err)
@@ -465,12 +508,16 @@ func TestMigratePopulatedUnversionedDatabase(t *testing.T) {
 				if len(entries) != 1 || entries[0].Title != "Unversioned" || entries[0].Episode != 3 {
 					t.Fatalf("ResumeEntries() = %#v", entries)
 				}
-				items, err := state.PendingSyncs(t.Context(), 10)
+				items, err := state.PendingSyncs(t.Context(), "first", 10)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(items) != 1 || items[0].Attempts != 1 {
+				if len(items) != 0 {
 					t.Fatalf("PendingSyncs() = %#v", items)
+				}
+				var attempts int
+				if err := state.db.QueryRowContext(t.Context(), `SELECT attempts FROM unowned_sync_queue`).Scan(&attempts); err != nil || attempts != 1 {
+					t.Fatalf("unowned attempts = %d, %v; want 1", attempts, err)
 				}
 			}
 		})

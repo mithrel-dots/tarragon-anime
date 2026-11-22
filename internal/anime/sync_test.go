@@ -2,7 +2,13 @@ package anime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +16,8 @@ import (
 	"tarragon-anime/internal/anilist"
 	"tarragon-anime/internal/store"
 )
+
+const testCredential = "test-credential"
 
 type fakeSync struct {
 	mu           sync.Mutex
@@ -21,6 +29,10 @@ type fakeSync struct {
 	remoteStatus string
 	listItems    []anilist.ListItem
 	listStatuses []string
+}
+
+func (f *fakeSync) Pin() (anilist.Authenticated, string, error) {
+	return f, testCredential, nil
 }
 
 func (f *fakeSync) ListEntry(context.Context, int) (anilist.ListEntry, bool, error) {
@@ -67,11 +79,6 @@ func (f *fakeSync) SetStatus(context.Context, int, string) error {
 }
 
 func (f *fakeSync) Viewer(context.Context) (anilist.Viewer, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.fail != nil {
-		return anilist.Viewer{}, f.fail
-	}
 	return anilist.Viewer{ID: 1, Name: "mithrel"}, nil
 }
 
@@ -81,7 +88,7 @@ func (f *fakeSync) savedProgress() []int {
 	return append([]int(nil), f.saved...)
 }
 
-func newSyncService(t *testing.T, state *memoryState, syncer syncClient, config Config) *Service {
+func newSyncService(t *testing.T, state stateStore, syncer syncClient, config Config) *Service {
 	t.Helper()
 	return NewService(&cachingAniList{}, navigationProvider{}, &fakePlayer{session: newFakeSession()}, state, nil, syncer, config, nil)
 }
@@ -104,7 +111,7 @@ func TestFlushSyncConflictPolicies(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			state := newMemoryState()
-			if err := state.EnqueueSync(t.Context(), 154587, 4); err != nil {
+			if err := state.EnqueueSync(t.Context(), testCredential, 154587, 4); err != nil {
 				t.Fatal(err)
 			}
 			syncer := &fakeSync{remote: test.remote, found: test.found}
@@ -186,7 +193,7 @@ func TestPullSyncConflictPolicies(t *testing.T) {
 
 func TestFlushSyncKeepsQueueWhenOffline(t *testing.T) {
 	state := newMemoryState()
-	if err := state.EnqueueSync(t.Context(), 154587, 4); err != nil {
+	if err := state.EnqueueSync(t.Context(), testCredential, 154587, 4); err != nil {
 		t.Fatal(err)
 	}
 	syncer := &fakeSync{fail: errors.New("network unreachable")}
@@ -207,9 +214,104 @@ func TestFlushSyncKeepsQueueWhenOffline(t *testing.T) {
 	}
 }
 
+func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
+	currentToken := "first-token"
+	offline := true
+	viewerResponse := `null`
+	var headers []string
+	var progress []int
+	httpClient := &http.Client{Transport: raceHTTPTransport(func(r *http.Request) (*http.Response, error) {
+		var request struct {
+			Query     string
+			Variables struct{ Progress int }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			return nil, err
+		}
+		headers = append(headers, r.Header.Get("Authorization"))
+		if offline {
+			return nil, errors.New("network unreachable")
+		}
+		var data string
+		switch {
+		case strings.Contains(request.Query, "Viewer"):
+			data = `{"Viewer":` + viewerResponse + `}`
+			if viewerResponse != `null` {
+				currentToken = "second-token"
+			}
+		case strings.Contains(request.Query, "mediaListEntry"):
+			currentToken = "third-token"
+			data = `{"Media":{"mediaListEntry":null}}`
+		default:
+			progress = append(progress, request.Variables.Progress)
+			data = `{"SaveMediaListEntry":{"progress":4,"status":"CURRENT"}}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":` + data + `}`))}, nil
+	})}
+	source := func() (string, error) { return currentToken, nil }
+	path := filepath.Join(t.TempDir(), "anime.db")
+	state, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := anilist.NewAuthenticatedClient(httpClient, source)
+	_, credential, err := syncer.Pin()
+	if err != nil || credential == "" || credential == currentToken {
+		t.Fatalf("Pin() did not produce a credential fingerprint: %v", err)
+	}
+	service := newSyncService(t, state, syncer, DefaultConfig())
+	active := &activePlayback{ctx: service.rootCtx, episodes: []Episode{{MediaID: 154587, Number: 4}}}
+	service.queueSync(active)
+	service.Close()
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	service = newSyncService(t, state, anilist.NewAuthenticatedClient(httpClient, source), DefaultConfig())
+	defer service.Close()
+
+	headers = nil
+	currentToken = "second-token"
+	service.FlushSync(t.Context())
+	if len(headers) != 0 {
+		t.Fatalf("another account attempted sync for the offline intent: %v", headers)
+	}
+	currentToken = "first-token"
+	service.FlushSync(t.Context())
+	if !slices.Equal(headers, []string{"Bearer first-token"}) || len(progress) != 0 {
+		t.Fatalf("offline retry: headers=%v progress=%v", headers, progress)
+	}
+	offline = false
+	headers = nil
+	service.FlushSync(t.Context())
+	if !slices.Equal(headers, []string{"Bearer first-token"}) || len(progress) != 0 {
+		t.Fatalf("unverified viewer attempted progress sync: headers=%v progress=%v", headers, progress)
+	}
+	items, err := state.PendingSyncs(t.Context(), credential, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("offline intent after restart = %v, %v", items, err)
+	}
+
+	headers = nil
+	viewerResponse = `{"id":1,"name":"first"}`
+	service.FlushSync(t.Context())
+	if !slices.Equal(headers, []string{"Bearer first-token", "Bearer first-token", "Bearer first-token"}) || !slices.Equal(progress, []int{4}) {
+		t.Fatalf("credential changed between Viewer, read, and write: headers=%v progress=%v", headers, progress)
+	}
+	items, err = state.PendingSyncs(t.Context(), credential, 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("pending after successful retry = %v, %v", items, err)
+	}
+}
+
 func TestSyncMarksCompletedOnFinalEpisode(t *testing.T) {
 	state := newMemoryState()
-	if err := state.EnqueueSync(t.Context(), 154587, 28); err != nil {
+	if err := state.EnqueueSync(t.Context(), testCredential, 154587, 28); err != nil {
 		t.Fatal(err)
 	}
 	syncer := &fakeSync{}
@@ -221,7 +323,7 @@ func TestSyncMarksCompletedOnFinalEpisode(t *testing.T) {
 
 func TestSyncCompletesEqualFinalProgress(t *testing.T) {
 	state := newMemoryState()
-	if err := state.EnqueueSync(t.Context(), 154587, 28); err != nil {
+	if err := state.EnqueueSync(t.Context(), testCredential, 154587, 28); err != nil {
 		t.Fatal(err)
 	}
 	syncer := &fakeSync{remote: 28, found: true, remoteStatus: "CURRENT"}
@@ -248,7 +350,7 @@ func (c *flakyMetadataAniList) Get(context.Context, int) (anilist.Media, error) 
 
 func TestSyncKeepsEqualProgressQueuedWhenFinalStatusLookupFails(t *testing.T) {
 	state := newMemoryState()
-	if err := state.EnqueueSync(t.Context(), 154587, 28); err != nil {
+	if err := state.EnqueueSync(t.Context(), testCredential, 154587, 28); err != nil {
 		t.Fatal(err)
 	}
 	metadata := &flakyMetadataAniList{err: errors.New("metadata unavailable")}
@@ -294,6 +396,10 @@ type blockingSync struct {
 	*fakeSync
 	started chan struct{}
 	finish  chan struct{}
+}
+
+func (s *blockingSync) Pin() (anilist.Authenticated, string, error) {
+	return s, testCredential, nil
 }
 
 func (s *blockingSync) ListEntry(ctx context.Context, _ int) (anilist.ListEntry, bool, error) {
@@ -348,10 +454,11 @@ func TestCloseCancelsAndWaitsForImmediateSync(t *testing.T) {
 
 func TestSyncDisabledWithoutToken(t *testing.T) {
 	state := newMemoryState()
-	if err := state.EnqueueSync(t.Context(), 1, 1); err != nil {
+	if err := state.EnqueueSync(t.Context(), testCredential, 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	newSyncService(t, state, nil, DefaultConfig()).FlushSync(t.Context())
+	syncer := anilist.NewAuthenticatedClient(nil, func() (string, error) { return "", nil })
+	newSyncService(t, state, syncer, DefaultConfig()).FlushSync(t.Context())
 	if state.pendingCount() != 1 {
 		t.Fatal("queue drained without an AniList token")
 	}

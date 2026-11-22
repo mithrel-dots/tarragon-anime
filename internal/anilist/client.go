@@ -3,7 +3,10 @@ package anilist
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -18,6 +21,17 @@ type Client struct {
 	endpoint string
 	http     *http.Client
 	token    TokenSource
+}
+
+var ErrNotSignedIn = errors.New("not signed in to AniList")
+
+// Authenticated operations from a pinned client use the same credential.
+type Authenticated interface {
+	Viewer(context.Context) (Viewer, error)
+	ListEntry(context.Context, int) (ListEntry, bool, error)
+	SaveProgress(context.Context, int, int, string) (ListEntry, error)
+	List(context.Context, int, string) ([]ListItem, error)
+	SetStatus(context.Context, int, string) error
 }
 
 type Media struct {
@@ -69,9 +83,21 @@ func (c *Client) accessToken() (string, error) {
 		return "", err
 	}
 	if token == "" {
-		return "", fmt.Errorf("not signed in to AniList")
+		return "", ErrNotSignedIn
 	}
 	return token, nil
+}
+
+// Pin snapshots the credential and returns its fingerprint for local queue ownership.
+func (c *Client) Pin() (Authenticated, string, error) {
+	token, err := c.accessToken()
+	if err != nil {
+		return nil, "", err
+	}
+	pinned := *c
+	pinned.token = func() (string, error) { return token, nil }
+	digest := sha256.Sum256([]byte(token))
+	return &pinned, hex.EncodeToString(digest[:]), nil
 }
 
 type ListEntry struct {
@@ -142,6 +168,9 @@ func (c *Client) Viewer(ctx context.Context) (Viewer, error) {
 	}
 	if err := c.do(ctx, gql, nil, &response); err != nil {
 		return Viewer{}, fmt.Errorf("get AniList viewer: %w", err)
+	}
+	if response.Viewer.ID <= 0 {
+		return Viewer{}, fmt.Errorf("get AniList viewer: no account returned")
 	}
 	return response.Viewer, nil
 }

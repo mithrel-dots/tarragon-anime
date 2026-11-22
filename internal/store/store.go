@@ -18,7 +18,7 @@ type Store struct {
 	db *sql.DB
 }
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 type columnShape struct {
 	name         string
@@ -343,13 +343,12 @@ func (s *Store) ResumeEntries(ctx context.Context, limit int) ([]ResumeEntry, er
 	return entries, nil
 }
 
-func (s *Store) EnqueueSync(ctx context.Context, mediaID, episode int) error {
+func (s *Store) EnqueueSync(ctx context.Context, credential string, mediaID, episode int) error {
+	// Replacement creates a fresh ID so in-flight acknowledgements cannot touch it.
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO sync_queue (anilist_id, episode, updated_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(anilist_id, episode) DO UPDATE SET
-			updated_at = excluded.updated_at`,
-		mediaID, episode, time.Now().Unix(),
+		INSERT OR REPLACE INTO sync_queue (credential, anilist_id, episode, updated_at)
+		VALUES (?, ?, ?, ?)`,
+		credential, mediaID, episode, time.Now().Unix(),
 	)
 	if err != nil {
 		return fmt.Errorf("enqueue AniList sync: %w", err)
@@ -357,10 +356,10 @@ func (s *Store) EnqueueSync(ctx context.Context, mediaID, episode int) error {
 	return nil
 }
 
-func (s *Store) PendingSyncs(ctx context.Context, limit int) ([]SyncItem, error) {
+func (s *Store) PendingSyncs(ctx context.Context, credential string, limit int) ([]SyncItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, anilist_id, episode, attempts
-		FROM sync_queue ORDER BY updated_at LIMIT ?`, limit)
+		FROM sync_queue WHERE credential = ? ORDER BY updated_at, id LIMIT ?`, credential, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query AniList sync queue: %w", err)
 	}
@@ -499,6 +498,21 @@ func (s *Store) migrate(ctx context.Context) error {
 		case 5:
 			statements = []string{
 				`CREATE INDEX watch_progress_media_write_seq ON watch_progress(anilist_id, write_seq DESC)`,
+			}
+		case 6:
+			// No credential can be inferred for older updates.
+			statements = []string{
+				`ALTER TABLE sync_queue RENAME TO unowned_sync_queue`,
+				`CREATE TABLE sync_queue (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					credential TEXT NOT NULL CHECK (credential <> ''),
+					anilist_id INTEGER NOT NULL,
+					episode INTEGER NOT NULL,
+					attempts INTEGER NOT NULL DEFAULT 0,
+					last_error TEXT NOT NULL DEFAULT '',
+					updated_at INTEGER NOT NULL,
+					UNIQUE (credential, anilist_id)
+				)`,
 			}
 		default:
 			return fmt.Errorf("no migration for SQLite schema version %d", target)

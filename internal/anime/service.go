@@ -2,6 +2,7 @@ package anime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -45,18 +46,14 @@ type stateStore interface {
 	SaveMediaSummary(context.Context, store.MediaInfo) (int, error)
 	MediaProgress(context.Context, int) (store.Progress, bool, error)
 	ResumeEntries(context.Context, int) ([]store.ResumeEntry, error)
-	EnqueueSync(context.Context, int, int) error
-	PendingSyncs(context.Context, int) ([]store.SyncItem, error)
+	EnqueueSync(context.Context, string, int, int) error
+	PendingSyncs(context.Context, string, int) ([]store.SyncItem, error)
 	DeleteSync(context.Context, int64) error
 	RecordSyncFailure(context.Context, int64, string) error
 }
 
 type syncClient interface {
-	ListEntry(context.Context, int) (anilist.ListEntry, bool, error)
-	SaveProgress(context.Context, int, int, string) (anilist.ListEntry, error)
-	List(context.Context, int, string) ([]anilist.ListItem, error)
-	SetStatus(context.Context, int, string) error
-	Viewer(context.Context) (anilist.Viewer, error)
+	Pin() (anilist.Authenticated, string, error)
 }
 
 const previewBudget = time.Second
@@ -104,9 +101,9 @@ type Service struct {
 
 	syncMu sync.Mutex
 
-	accountMu    sync.Mutex
-	accountToken string
-	accountName  string
+	accountMu         sync.Mutex
+	accountCredential string
+	accountName       string
 
 	rootCtx       context.Context
 	rootCancel    context.CancelFunc
@@ -228,24 +225,24 @@ func (s *Service) StartLogin(context.Context) error {
 // Account returns the signed-in AniList username, caching it per token so the
 // launcher does not query AniList on every keystroke.
 func (s *Service) Account(ctx context.Context) string {
-	if s.tokens == nil || s.sync == nil {
+	if s.sync == nil {
 		return ""
 	}
-	token, err := s.tokens.Token()
-	if err != nil || token == "" {
+	client, credential, err := s.sync.Pin()
+	if err != nil {
 		return ""
 	}
 	s.accountMu.Lock()
 	defer s.accountMu.Unlock()
-	if s.accountToken == token {
+	if s.accountCredential == credential {
 		return s.accountName
 	}
-	viewer, err := s.sync.Viewer(ctx)
+	viewer, err := client.Viewer(ctx)
 	if err != nil {
 		s.logger.Printf("look up AniList account: %v", err)
 		return ""
 	}
-	s.accountToken, s.accountName = token, viewer.Name
+	s.accountCredential, s.accountName = credential, viewer.Name
 	return s.accountName
 }
 
@@ -258,7 +255,7 @@ func (s *Service) Logout(context.Context) error {
 		return err
 	}
 	s.accountMu.Lock()
-	s.accountToken, s.accountName = "", ""
+	s.accountCredential, s.accountName = "", ""
 	s.accountMu.Unlock()
 	s.logger.Printf("AniList signed out")
 	return nil
@@ -268,11 +265,15 @@ func (s *Service) List(ctx context.Context, status string) ([]ListItem, error) {
 	if s.sync == nil {
 		return nil, fmt.Errorf("AniList list access is unavailable")
 	}
-	viewer, err := s.sync.Viewer(ctx)
+	client, _, err := s.sync.Pin()
+	if err != nil {
+		return nil, err
+	}
+	viewer, err := client.Viewer(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get AniList viewer for list: %w", err)
 	}
-	items, err := s.sync.List(ctx, viewer.ID, status)
+	items, err := client.List(ctx, viewer.ID, status)
 	if err != nil {
 		return nil, err
 	}
@@ -293,10 +294,11 @@ func (s *Service) SetListStatus(ctx context.Context, mediaID int, status string)
 	if s.sync == nil {
 		return fmt.Errorf("AniList list access is unavailable")
 	}
-	if err := s.sync.SetStatus(ctx, mediaID, status); err != nil {
+	client, _, err := s.sync.Pin()
+	if err != nil {
 		return err
 	}
-	return nil
+	return client.SetStatus(ctx, mediaID, status)
 }
 
 func (s *Service) OpenMedia(_ context.Context, mediaID int) error {
@@ -810,28 +812,25 @@ func (s *Service) syncConfigured() bool {
 	return s.config.Sync.Enabled && s.sync != nil && s.state != nil
 }
 
-func (s *Service) syncEnabled() bool {
-	if !s.syncConfigured() {
-		return false
-	}
-	// Queued updates are retained until the user signs in.
-	return s.tokens == nil || s.SignedIn()
-}
-
 // PullSync imports the signed-in user's AniList progress into local history.
 func (s *Service) PullSync(ctx context.Context) {
-	if !s.syncEnabled() {
+	if !s.syncConfigured() {
 		return
 	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	viewer, err := s.sync.Viewer(ctx)
+	client, _, err := s.sync.Pin()
+	if err != nil {
+		s.logSyncCredentialError(err)
+		return
+	}
+	viewer, err := client.Viewer(ctx)
 	if err != nil {
 		s.logger.Printf("get AniList viewer for history sync: %v", err)
 		return
 	}
-	items, err := s.sync.List(ctx, viewer.ID, "")
+	items, err := client.List(ctx, viewer.ID, "")
 	if err != nil {
 		s.logger.Printf("read AniList history: %v", err)
 		return
@@ -876,13 +875,18 @@ func (s *Service) PullSync(ctx context.Context) {
 }
 
 func (s *Service) queueSync(active *activePlayback) {
-	if !s.syncEnabled() || active.synced || active.index < 0 || active.index >= len(active.episodes) {
+	if !s.syncConfigured() || active.synced || active.index < 0 || active.index >= len(active.episodes) {
+		return
+	}
+	_, credential, err := s.sync.Pin()
+	if err != nil {
+		s.logSyncCredentialError(err)
 		return
 	}
 	episode := active.episodes[active.index]
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(active.ctx), 5*time.Second)
 	defer cancel()
-	if err := s.state.EnqueueSync(ctx, episode.MediaID, episode.Number); err != nil {
+	if err := s.state.EnqueueSync(ctx, credential, episode.MediaID, episode.Number); err != nil {
 		s.logger.Printf("queue AniList sync media_id=%d episode=%d: %v", episode.MediaID, episode.Number, err)
 		return
 	}
@@ -896,23 +900,36 @@ func (s *Service) queueSync(active *activePlayback) {
 }
 
 func (s *Service) FlushSync(ctx context.Context) {
-	if !s.syncEnabled() {
+	if !s.syncConfigured() {
 		return
 	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
-	items, err := s.state.PendingSyncs(ctx, 32)
+	client, credential, err := s.sync.Pin()
+	if err != nil {
+		s.logSyncCredentialError(err)
+		return
+	}
+	items, err := s.state.PendingSyncs(ctx, credential, 32)
 	if err != nil {
 		s.logger.Printf("read AniList sync queue: %v", err)
+		return
+	}
+	if len(items) == 0 {
+		return
+	}
+	if _, err := client.Viewer(ctx); err != nil {
+		s.logger.Printf("verify AniList viewer for progress sync: %v", err)
 		return
 	}
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.pushSync(ctx, item); err != nil {
+		if err := s.pushSync(ctx, client, item); err != nil {
 			s.logger.Printf("sync AniList media_id=%d episode=%d: %v", item.MediaID, item.Episode, err)
-			if err := s.state.RecordSyncFailure(ctx, item.ID, err.Error()); err != nil {
+			// Keep upstream error text out of persistent queue state.
+			if err := s.state.RecordSyncFailure(ctx, item.ID, "AniList progress sync failed"); err != nil {
 				s.logger.Printf("record AniList sync failure: %v", err)
 			}
 			continue
@@ -923,8 +940,14 @@ func (s *Service) FlushSync(ctx context.Context) {
 	}
 }
 
-func (s *Service) pushSync(ctx context.Context, item store.SyncItem) error {
-	remote, found, err := s.sync.ListEntry(ctx, item.MediaID)
+func (s *Service) logSyncCredentialError(err error) {
+	if !errors.Is(err, anilist.ErrNotSignedIn) {
+		s.logger.Printf("read AniList credential: %v", err)
+	}
+}
+
+func (s *Service) pushSync(ctx context.Context, client anilist.Authenticated, item store.SyncItem) error {
+	remote, found, err := client.ListEntry(ctx, item.MediaID)
 	if err != nil {
 		return err
 	}
@@ -951,7 +974,7 @@ func (s *Service) pushSync(ctx context.Context, item store.SyncItem) error {
 	if found && remote.Progress == target && (status != "COMPLETED" || remote.Status == "COMPLETED") {
 		return nil
 	}
-	entry, err := s.sync.SaveProgress(ctx, item.MediaID, target, status)
+	entry, err := client.SaveProgress(ctx, item.MediaID, target, status)
 	if err != nil {
 		return err
 	}
