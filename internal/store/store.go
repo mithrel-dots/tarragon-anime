@@ -216,21 +216,34 @@ func (s *Store) SaveProgress(ctx context.Context, progress Progress) error {
 }
 
 func (s *Store) SaveMedia(ctx context.Context, media MediaInfo) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.saveMedia(ctx, media, false)
+	return err
+}
+
+// SaveMediaSummary preserves an existing aired count when the summary doesn't know it.
+func (s *Store) SaveMediaSummary(ctx context.Context, media MediaInfo) (int, error) {
+	return s.saveMedia(ctx, media, true)
+}
+
+func (s *Store) saveMedia(ctx context.Context, media MediaInfo, summary bool) (int, error) {
+	var airedEpisodes int
+	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO media (anilist_id, title, preview_path, episodes, aired_episodes, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(anilist_id) DO UPDATE SET
 			title = excluded.title,
 			preview_path = excluded.preview_path,
 			episodes = excluded.episodes,
-			aired_episodes = excluded.aired_episodes,
-			updated_at = excluded.updated_at`,
-		media.ID, media.Title, media.PreviewPath, media.Episodes, media.AiredEpisodes, time.Now().Unix(),
-	)
+			aired_episodes = CASE WHEN ? AND excluded.aired_episodes < 0
+				THEN media.aired_episodes ELSE excluded.aired_episodes END,
+			updated_at = excluded.updated_at
+		RETURNING aired_episodes`,
+		media.ID, media.Title, media.PreviewPath, media.Episodes, media.AiredEpisodes, time.Now().Unix(), summary,
+	).Scan(&airedEpisodes)
 	if err != nil {
-		return fmt.Errorf("save media %d: %w", media.ID, err)
+		return 0, fmt.Errorf("save media %d: %w", media.ID, err)
 	}
-	return nil
+	return airedEpisodes, nil
 }
 
 func (s *Store) CachedMedia(ctx context.Context, mediaID int) (MediaInfo, bool, error) {

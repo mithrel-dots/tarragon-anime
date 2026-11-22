@@ -248,6 +248,16 @@ func (s *memoryState) SaveMedia(_ context.Context, media store.MediaInfo) error 
 	return nil
 }
 
+func (s *memoryState) SaveMediaSummary(_ context.Context, media store.MediaInfo) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cached, found := s.media[media.ID]; found && media.AiredEpisodes < 0 {
+		media.AiredEpisodes = cached.AiredEpisodes
+	}
+	s.media[media.ID] = media
+	return media.AiredEpisodes, nil
+}
+
 func (s *memoryState) CachedMedia(_ context.Context, mediaID int) (store.MediaInfo, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -42,6 +42,7 @@ type stateStore interface {
 	Progress(context.Context, int, int) (store.Progress, bool, error)
 	SaveProgress(context.Context, store.Progress) error
 	SaveMedia(context.Context, store.MediaInfo) error
+	SaveMediaSummary(context.Context, store.MediaInfo) (int, error)
 	MediaProgress(context.Context, int) (store.Progress, bool, error)
 	ResumeEntries(context.Context, int) ([]store.ResumeEntry, error)
 	EnqueueSync(context.Context, int, int) error
@@ -343,9 +344,6 @@ func (s *Service) cachedSearch(ctx context.Context, query string) ([]Media, erro
 }
 
 func (s *Service) cacheMedia(ctx context.Context, item anilist.Media) Media {
-	s.cacheMu.Lock()
-	s.media[item.ID] = item
-	s.cacheMu.Unlock()
 	media := mediaFromAniList(item)
 	if s.preview != nil && item.CoverURL != "" {
 		path, err := s.preview.Get(ctx, item.ID, item.CoverURL)
@@ -355,14 +353,23 @@ func (s *Service) cacheMedia(ctx context.Context, item anilist.Media) Media {
 			media.CoverURL = path
 		}
 	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
 	if s.state != nil {
-		if err := s.state.SaveMedia(ctx, store.MediaInfo{
+		airedEpisodes, err := s.state.SaveMediaSummary(ctx, store.MediaInfo{
 			ID: media.ID, Title: media.Title, PreviewPath: media.CoverURL, Episodes: media.Episodes,
 			AiredEpisodes: item.AiredEpisodes,
-		}); err != nil {
+		})
+		if err != nil {
 			s.logger.Printf("save media media_id=%d: %v", media.ID, err)
+		} else {
+			item.AiredEpisodes = airedEpisodes
 		}
 	}
+	if cached, ok := s.media[item.ID]; ok && item.AiredEpisodes < 0 {
+		item.AiredEpisodes = cached.AiredEpisodes
+	}
+	s.media[item.ID] = item
 	return media
 }
 
@@ -451,6 +458,12 @@ func (s *Service) refreshEpisodes(ctx context.Context, mediaID int) ([]Episode, 
 		}
 		s.logger.Printf("AniList episodes unavailable, using cached media media_id=%d: %v", mediaID, err)
 		media = cached
+	}
+	s.cacheMu.Lock()
+	if err != nil {
+		if cached, found := s.media[mediaID]; found {
+			media = cached
+		}
 	} else if s.state != nil {
 		// Keep an existing local preview; listing episodes must not download artwork.
 		cached, _, _ := s.state.CachedMedia(ctx, mediaID)
@@ -460,7 +473,6 @@ func (s *Service) refreshEpisodes(ctx context.Context, mediaID int) ([]Episode, 
 			s.logger.Printf("save episode metadata media_id=%d: %v", mediaID, err)
 		}
 	}
-	s.cacheMu.Lock()
 	s.media[mediaID] = media
 	delete(s.episodes, mediaID)
 	s.cacheMu.Unlock()
