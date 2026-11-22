@@ -38,8 +38,9 @@ type requestJob struct {
 }
 
 type requestState struct {
-	mu      *sync.Mutex
-	current *requestJob
+	mu        *sync.Mutex
+	current   *requestJob
+	published response
 }
 
 func (s *requestState) replace(job *requestJob) {
@@ -49,6 +50,7 @@ func (s *requestState) replace(job *requestJob) {
 		s.current.cancel()
 	}
 	s.current = job
+	s.published = response{}
 }
 
 func (s *requestState) finish(job *requestJob) {
@@ -66,8 +68,34 @@ func (s *requestState) writeResponse(w io.Writer, job *requestJob, payload Paylo
 	if s.current != job || job.ctx.Err() != nil {
 		return false, nil
 	}
-	err := json.NewEncoder(w).Encode(response{Type: "response", QueryID: job.message.QueryID, Data: payload})
-	return err == nil, err
+	reply := response{Type: "response", QueryID: job.message.QueryID, Data: payload}
+	if err := json.NewEncoder(w).Encode(reply); err != nil {
+		return false, err
+	}
+	s.published = reply
+	return true, nil
+}
+
+func (s *requestState) allowsSelection(message Message) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if message.QueryID == "" || message.QueryID != s.published.QueryID || message.ResultID == "" {
+		return false
+	}
+	for _, result := range s.published.Data.Results {
+		if result.ID != message.ResultID {
+			continue
+		}
+		if message.Action == "" && len(result.Actions) == 0 {
+			return true
+		}
+		for _, action := range result.Actions {
+			if action.Name == message.Action {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type requestQueue struct {
@@ -169,7 +197,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 			requests.replace(job)
 			queue.replace(job)
 		case "select":
-			success, text := d.handler.Select(runCtx, message)
+			success, text := false, "Selection is stale or unavailable; search again"
+			if requests.allowsSelection(message) && runCtx.Err() == nil {
+				success, text = d.handler.Select(runCtx, message)
+			}
 			if err := d.write(conn, selectResponse{Type: "select_response", Success: success, Message: text}); err != nil {
 				return fmt.Errorf("write Tarragon selection response: %w", err)
 			}

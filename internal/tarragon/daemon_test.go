@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ import (
 type daemonHandler struct{}
 
 func (daemonHandler) Request(_ context.Context, _, text string) Payload {
-	return Payload{Results: []Result{{ID: "result", Label: text}}}
+	return Payload{Results: []Result{{ID: "result", Label: text, Actions: []Action{{Name: "play"}}}}}
 }
 
 func (daemonHandler) Select(context.Context, Message) (bool, string) {
@@ -331,7 +332,7 @@ func TestDaemonKeepsReadingWhileWorkersAreSaturated(t *testing.T) {
 	}
 
 	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "flood-0", ResultID: "result"})
-	if selection := readDaemonMessage(t, client); selection.Type != "select_response" || !selection.Success {
+	if selection := readDaemonMessage(t, client); selection.Type != "select_response" || selection.Success {
 		t.Fatalf("select response = %#v", selection)
 	}
 
@@ -339,6 +340,95 @@ func TestDaemonKeepsReadingWhileWorkersAreSaturated(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(release)
+}
+
+type queuedSelectionHandler struct {
+	*Plugin
+	blocked  chan struct{}
+	release  chan struct{}
+	selected chan Message
+}
+
+func (h *queuedSelectionHandler) Request(ctx context.Context, queryID, text string) Payload {
+	if text == "hold" {
+		h.blocked <- struct{}{}
+		<-h.release
+		return Payload{}
+	}
+	return h.Plugin.Request(ctx, queryID, text)
+}
+
+func (h *queuedSelectionHandler) Select(ctx context.Context, message Message) (bool, string) {
+	h.selected <- message
+	return h.Plugin.Select(ctx, message)
+}
+
+func TestDaemonRejectsStalePlaybackWhileReplacementIsQueued(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	handler := &queuedSelectionHandler{
+		Plugin:   NewPlugin(&fakeAnimeService{}, "anime", "", "", logger),
+		blocked:  make(chan struct{}, maxConcurrentRequests),
+		release:  make(chan struct{}),
+		selected: make(chan Message, 16),
+	}
+	client := startDaemonTestClient(t, handler)
+	release := sync.OnceFunc(func() { close(handler.release) })
+	defer release()
+
+	request := func(queryID, text string) {
+		t.Helper()
+		sendDaemonMessage(t, client, Message{Type: "request", QueryID: queryID, Text: text})
+	}
+	readResponse := func(queryID string) {
+		t.Helper()
+		if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != queryID {
+			t.Fatalf("response for %s = %#v", queryID, reply)
+		}
+	}
+	selectResult := func(queryID, resultID, action string, success bool) {
+		t.Helper()
+		message := Message{Type: "select", QueryID: queryID, ResultID: resultID, Action: action}
+		sendDaemonMessage(t, client, message)
+		if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.Success != success {
+			t.Fatalf("selection %+v = %#v, want success %t", message, reply, success)
+		}
+		if success {
+			if selected := receive(t, handler.selected); selected != message {
+				t.Fatalf("dispatched %+v, want %+v", selected, message)
+			}
+		} else {
+			select {
+			case selected := <-handler.selected:
+				t.Fatalf("rejected selection reached the plugin: %+v", selected)
+			default:
+			}
+		}
+	}
+
+	request("q1", "play 154587 4")
+	readResponse("q1")
+	for i := range maxConcurrentRequests {
+		request(fmt.Sprintf("held-%d", i), "hold")
+		receive(t, handler.blocked)
+	}
+	request("q2", "play 154587 5")
+	selectResult("q1", "episode:154587:4", "play", false)
+	selectResult("q2", "episode:154587:5", "play", false)
+	release()
+	readResponse("q2")
+	selectResult("q2", "episode:154587:4", "play", false)
+	selectResult("q2", "episode:154587:5", "login", false)
+	selectResult("q2", "episode:154587:5", "play", true)
+
+	request("browse", "episodes 154587")
+	readResponse("browse")
+	selectResult("browse", "episode:154587:4", "play", true)
+	request("search", "frieren")
+	readResponse("search")
+	selectResult("search", "media:154587", "resume", true)
+	request("account", "login")
+	readResponse("account")
+	selectResult("account", "auth:login", "login", true)
 }
 
 type orderedRequestHandler struct {
@@ -396,41 +486,42 @@ func TestDaemonDropsSupersededOutOfOrderResponse(t *testing.T) {
 
 type concurrentResponseHandler struct {
 	requestStarted chan struct{}
-	selectStarted  chan struct{}
 	release        chan struct{}
 }
 
 func (h *concurrentResponseHandler) Request(context.Context, string, string) Payload {
 	close(h.requestStarted)
 	<-h.release
-	return Payload{Results: []Result{{ID: "result", Label: "result"}}}
+	return Payload{Results: []Result{{ID: "result", Label: "result", Actions: []Action{{Name: "play"}}}}}
 }
 
 func (h *concurrentResponseHandler) Select(context.Context, Message) (bool, string) {
-	close(h.selectStarted)
-	<-h.release
 	return true, "selected"
 }
 
-func TestDaemonSerializesConcurrentResponses(t *testing.T) {
+func TestDaemonRejectsSelectionBeforeResponse(t *testing.T) {
 	handler := &concurrentResponseHandler{
 		requestStarted: make(chan struct{}),
-		selectStarted:  make(chan struct{}),
 		release:        make(chan struct{}),
 	}
 	client := startDaemonTestClient(t, handler)
+	release := sync.OnceFunc(func() { close(handler.release) })
+	defer release()
 	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "query"})
 	receive(t, handler.requestStarted)
-	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query", ResultID: "result"})
-	receive(t, handler.selectStarted)
-	close(handler.release)
-
-	types := make(map[string]bool, 2)
-	for range 2 {
-		types[readDaemonMessage(t, client).Type] = true
+	selectResult := Message{Type: "select", QueryID: "query", ResultID: "result", Action: "play"}
+	sendDaemonMessage(t, client, selectResult)
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.Success {
+		t.Fatalf("unpublished selection = %#v", reply)
 	}
-	if !types["response"] || !types["select_response"] {
-		t.Fatalf("response types = %#v", types)
+	release()
+
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != "query" {
+		t.Fatalf("published response = %#v", reply)
+	}
+	sendDaemonMessage(t, client, selectResult)
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || !reply.Success {
+		t.Fatalf("published selection = %#v", reply)
 	}
 }
 
@@ -440,7 +531,10 @@ type synchronousSelectHandler struct {
 	requestStarted chan struct{}
 }
 
-func (h *synchronousSelectHandler) Request(context.Context, string, string) Payload {
+func (h *synchronousSelectHandler) Request(_ context.Context, queryID, _ string) Payload {
+	if queryID == "query" {
+		return Payload{Results: []Result{{ID: "result", Actions: []Action{{Name: "play"}}}}}
+	}
 	close(h.requestStarted)
 	return Payload{Results: []Result{}}
 }
@@ -458,7 +552,11 @@ func TestDaemonSelectionRemainsSynchronous(t *testing.T) {
 		requestStarted: make(chan struct{}),
 	}
 	client := startDaemonTestClient(t, handler)
-	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query", ResultID: "result"})
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "query"})
+	if response := readDaemonMessage(t, client); response.Type != "response" || response.QueryID != "query" {
+		t.Fatalf("request response = %#v", response)
+	}
+	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query", ResultID: "result", Action: "play"})
 	receive(t, handler.selectStarted)
 	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "next"})
 	select {
