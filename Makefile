@@ -48,8 +48,8 @@ install: check-deps
 	@command -v xdg-mime >/dev/null && xdg-mime default tarragon-anime.desktop x-scheme-handler/tarragon-anime || true
 
 uninstall:
-	rm -rf "$(PLUGIN_DIR)"
-	rm -f "$(DESKTOP_FILE)"
+	@if [ -n "$(PLUGIN_DIR)" ]; then rm -f -- "$(PLUGIN_DIR)/tarragon-anime" "$(PLUGIN_DIR)/plugin.toml"; fi
+	rm -f -- "$(DESKTOP_FILE)"
 	@command -v update-desktop-database >/dev/null && update-desktop-database "$(DESKTOP_DIR)" || true
 
 run: check-deps
