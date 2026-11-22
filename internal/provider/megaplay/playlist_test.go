@@ -10,12 +10,21 @@ import (
 
 func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
 	playlist := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nsegment.jpg\n#EXT-X-ENDLIST\n"
-	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, "", nil)
+	body, resources, err := rewriteMediaPlaylist("https://cdn.test/media/index.m3u8", playlist, "", nil, true)
 	if err != nil || resources["0.key"] != "https://cdn.test/media/key.bin" || resources["1.mp4"] != "https://cdn.test/media/init.mp4" || resources["2.m4s"] != "https://cdn.test/media/segment.jpg" {
 		t.Fatalf("rewritten resources: %v, %v", resources, err)
 	}
 	if !strings.Contains(body, `URI="0.key"`) || !strings.Contains(body, `URI="1.mp4"`) {
 		t.Fatalf("missing URI attributes: %s", body)
+	}
+	for _, directive := range []string{
+		`#EXT-X-PART:DURATION=1,URI="https://cdn.test/part.ts"`,
+		`#EXT-X-KEY:METHOD=AES-128,X-URI="key.bin",URI="key.bin"`,
+	} {
+		withDirective := strings.Replace(playlist, "#EXTINF:", directive+"\n#EXTINF:", 1)
+		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", withDirective, "", nil, true); err == nil {
+			t.Fatalf("exact playback accepted an unrelayed resource directive: %s", directive)
+		}
 	}
 	for _, invalid := range []string{
 		"<html>temporarily unavailable</html>",
@@ -25,7 +34,7 @@ func TestPlaylistRewritesKeysMapsAndRejectsUnsupportedMedia(t *testing.T) {
 		"#EXTM3U\n#EXTINF:5,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n",
 		"#EXTM3U\nseg.jpg\n#EXT-X-ENDLIST\n",
 	} {
-		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, "", nil); err == nil {
+		if _, _, err := rewriteMediaPlaylist("https://cdn.test/index.m3u8", invalid, "", nil, false); err == nil {
 			t.Fatalf("accepted invalid media: %q", invalid)
 		}
 	}
@@ -130,7 +139,7 @@ func TestPrepareServesSelectedVideoAndAudio(t *testing.T) {
 		"https://cdn.test/a/audio/en.m3u8": media("en"),
 	}}
 	headers := map[string]string{"Referer": "https://megaplay.test/"}
-	playlists, resources, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/master.m3u8", headers, "best", "dub", codec)
+	playlists, resources, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/master.m3u8", headers, "best", "dub", codec, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,14 +163,14 @@ func TestPrepareServesSelectedVideoAndAudio(t *testing.T) {
 
 	// A muxed media playlist is served directly, and nil cipher refuses encrypted segments.
 	upstream.bodies["https://cdn.test/b/index.m3u8"] = "#EXTM3U\n#EXTINF:4,\nseg.jpg\n#EXT-X-ENDLIST\n"
-	playlists, resources, err = Prepare(t.Context(), upstream.fetch, "https://cdn.test/b/index.m3u8", nil, "best", "sub", nil)
+	playlists, resources, err = Prepare(t.Context(), upstream.fetch, "https://cdn.test/b/index.m3u8", nil, "best", "sub", nil, false)
 	if err != nil || len(playlists) != 1 || resources["0.ts"] != "https://cdn.test/b/seg.jpg" {
 		t.Fatalf("media playlist = %#v, %#v, %v", playlists, resources, err)
 	}
-	if _, _, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/video.m3u8", nil, "best", "sub", nil); err == nil {
+	if _, _, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/video.m3u8", nil, "best", "sub", nil, false); err == nil {
 		t.Fatal("prepared encrypted segments without a cipher")
 	}
-	if _, _, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/master.m3u8", headers, "best", "sub", codec); err == nil {
+	if _, _, err := Prepare(t.Context(), upstream.fetch, "https://cdn.test/a/master.m3u8", headers, "best", "sub", codec, false); err == nil {
 		t.Fatal("prepared a missing Japanese audio playlist")
 	}
 }

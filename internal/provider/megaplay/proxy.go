@@ -23,6 +23,7 @@ type proxyEntry struct {
 	playlists map[string]string // Local name to body; stream.m3u8 is the entry point.
 	resources map[string]string
 	headers   map[string]string
+	exact     bool
 }
 
 // Proxy serves published playlists from loopback and relays only the media
@@ -52,8 +53,9 @@ func StartProxy(client *http.Client) (*Proxy, error) {
 }
 
 // Publish adds a stream and returns its local entry point. Only the newest
-// entries are kept. A cancelled lookup publishes nothing.
-func (p *Proxy) Publish(ctx context.Context, playlists, resources, headers map[string]string) (string, error) {
+// entries are kept. A cancelled lookup publishes nothing. Exact entries reject
+// upstream changes to the requested resource URL.
+func (p *Proxy) Publish(ctx context.Context, playlists, resources, headers map[string]string, exact bool) (string, error) {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
@@ -64,7 +66,7 @@ func (p *Proxy) Publish(ctx context.Context, playlists, resources, headers map[s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	p.entries[token] = proxyEntry{maps.Clone(playlists), maps.Clone(resources), maps.Clone(headers)}
+	p.entries[token] = proxyEntry{maps.Clone(playlists), maps.Clone(resources), maps.Clone(headers), exact}
 	p.order = append(p.order, token)
 	for len(p.order) > maxProxyEntries {
 		delete(p.entries, p.order[0])
@@ -111,7 +113,7 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	resp, err := p.fetch(ctx, r, endpoint, entry.headers)
+	resp, err := p.fetch(ctx, r, endpoint, entry)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -123,7 +125,7 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	contentType := "video/mp2t"
-	if strings.HasSuffix(parts[1], ".key") {
+	if strings.HasSuffix(parts[1], ".key") || parts[1] == "subtitle" {
 		contentType = "application/octet-stream"
 	} else if strings.HasSuffix(parts[1], ".mp4") || strings.HasSuffix(parts[1], ".m4s") {
 		contentType = "video/mp4"
@@ -140,7 +142,7 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 // player prefetching ahead would otherwise reach a premature end of file.
 var retryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
-func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, headers map[string]string) (*http.Response, error) {
+func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, entry proxyEntry) (*http.Response, error) {
 	var last error
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, r.Method, endpoint, nil)
@@ -148,7 +150,7 @@ func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, hea
 			return nil, fmt.Errorf("invalid media request")
 		}
 		for _, key := range []string{"Referer", "Origin", "User-Agent"} {
-			if value := headers[key]; value != "" {
+			if value := entry.headers[key]; value != "" {
 				req.Header.Set(key, value)
 			}
 		}
@@ -161,6 +163,9 @@ func (p *Proxy) fetch(ctx context.Context, r *http.Request, endpoint string, hea
 			return nil, netguard.ErrDestination
 		case err != nil:
 			last = fmt.Errorf("media upstream unavailable")
+		case entry.exact && (resp.Request == nil || resp.Request.URL.String() != endpoint):
+			resp.Body.Close()
+			return nil, errors.New("exact media resource URL changed")
 		case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent:
 			return resp, nil
 		default:

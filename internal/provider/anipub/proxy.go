@@ -9,7 +9,7 @@ import (
 
 // Publication belongs to the client, not to the lookup context. Cancelling
 // losing provider lookups must not stop the selected stream's local server.
-func (c *Client) publish(ctx context.Context, playlists, resources, headers map[string]string) (string, error) {
+func (c *Client) publish(ctx context.Context, playlists, resources, headers map[string]string, exact bool) (string, error) {
 	c.proxyMu.Lock()
 	defer c.proxyMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -25,7 +25,7 @@ func (c *Client) publish(ctx context.Context, playlists, resources, headers map[
 		}
 		c.proxy = proxy
 	}
-	return c.proxy.Publish(ctx, playlists, resources, headers)
+	return c.proxy.Publish(ctx, playlists, resources, headers, exact)
 }
 
 func (c *Client) Close() {

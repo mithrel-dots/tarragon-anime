@@ -4,6 +4,7 @@ package anipub
 
 import (
 	"context"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -82,7 +83,7 @@ func TestLiveBrowserStreams(t *testing.T) {
 			if err != nil || len(streams) == 0 {
 				t.Fatalf("streams=%d error=%v", len(streams), err)
 			}
-			stream, err := client.prepareStream(ctx, streams[0], "worst", mode, nil)
+			stream, err := client.prepareStream(ctx, streams[0], "worst", mode, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -201,9 +202,14 @@ func TestLiveBlackCloverSeason2Premiere(t *testing.T) {
 	if streams[0].Source != "native" || streams[0].Subtitle == "" {
 		t.Fatal("expected native resolution with full English subtitles")
 	}
-	subtitle, _, err := client.resource(ctx, streams[0].Subtitle, streams[0].Headers)
-	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(subtitle)), "WEBVTT") || !strings.Contains(string(subtitle), "-->") {
-		t.Fatalf("English subtitle track is not readable WebVTT: %v", err)
+	subtitle, err := (&http.Client{Timeout: 20 * time.Second}).Get(streams[0].Subtitle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subtitle.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(subtitle.Body, maxBody))
+	if err != nil || subtitle.StatusCode != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(string(body)), "WEBVTT") || !strings.Contains(string(body), "-->") {
+		t.Fatalf("English subtitle track is not readable WebVTT: status=%d, err=%v", subtitle.StatusCode, err)
 	}
 	providertest.CheckMedia(t, ctx, streams[0])
 }

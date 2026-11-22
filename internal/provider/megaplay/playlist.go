@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	resolutionRE = regexp.MustCompile(`^\d+x(\d+)$`)
-	uriRE        = regexp.MustCompile(`\bURI="([^"]+)"`)
+	resolutionRE   = regexp.MustCompile(`^\d+x(\d+)$`)
+	uriRE          = regexp.MustCompile(`\bURI="([^"]+)"`)
+	resourceAttrRE = regexp.MustCompile(`(?i)\b(?:URI|X-ASSET-LIST)\s*=`)
 )
 
 type rendition struct {
@@ -40,8 +41,9 @@ type playlistSelection struct {
 // Prepare selects the requested rendition of a master playlist and normalizes
 // the media playlists for the loopback proxy. playlists always holds the entry
 // point, stream.m3u8; resources maps local names to upstream media URLs. A nil
-// cipher refuses encrypted segment URLs.
-func Prepare(ctx context.Context, fetch Fetch, master string, headers map[string]string, quality, translation string, codec *Cipher) (playlists, resources map[string]string, err error) {
+// cipher refuses encrypted segment URLs. Exact playlists refuse resource
+// directives they cannot rewrite to the relay.
+func Prepare(ctx context.Context, fetch Fetch, master string, headers map[string]string, quality, translation string, codec *Cipher, exact bool) (playlists, resources map[string]string, err error) {
 	body, base, err := fetch(ctx, master, headers)
 	if err != nil {
 		return nil, nil, err
@@ -56,7 +58,7 @@ func Prepare(ctx context.Context, fetch Fetch, master string, headers map[string
 			return nil, nil, err
 		}
 	}
-	playlist, resources, err := rewriteMediaPlaylist(base, string(body), "", codec)
+	playlist, resources, err := rewriteMediaPlaylist(base, string(body), "", codec, exact)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -66,7 +68,7 @@ func Prepare(ctx context.Context, fetch Fetch, master string, headers map[string
 		if err != nil {
 			return nil, nil, err
 		}
-		audio, audioResources, err := rewriteMediaPlaylist(base, string(body), "a", codec)
+		audio, audioResources, err := rewriteMediaPlaylist(base, string(body), "a", codec, exact)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -270,7 +272,7 @@ func (s playlistSelection) localMaster() string {
 // Local segment names carry their actual media type. MegaPlay's CDN serves TS
 // bytes from .jpg/.html/.js URLs; FFmpeg rejects those extensions even though
 // Chromium accepts them. Only resources named by this VOD playlist are proxied.
-func rewriteMediaPlaylist(base, body, prefix string, codec *Cipher) (string, map[string]string, error) {
+func rewriteMediaPlaylist(base, body, prefix string, codec *Cipher, exact bool) (string, map[string]string, error) {
 	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") || !strings.Contains(body, "#EXT-X-ENDLIST") {
 		return "", nil, errors.New("MegaPlay source is not a complete VOD playlist")
 	}
@@ -314,13 +316,25 @@ func rewriteMediaPlaylist(base, body, prefix string, codec *Cipher) (string, map
 			if strings.HasPrefix(line, "#EXT-X-MAP:") {
 				extension = "mp4"
 			}
-			if match := uriRE.FindStringSubmatch(line); match != nil {
+			match := uriRE.FindStringSubmatch(line)
+			if exact {
+				_, attrs, _ := strings.Cut(line, ":")
+				parsed, err := parseAttributes(attrs)
+				valid := match != nil && parsed["URI"] == match[1] && len(resourceAttrRE.FindAllString(attrs, 2)) == 1
+				noKey := match == nil && extension == "key" && parsed["METHOD"] == "NONE" && !resourceAttrRE.MatchString(attrs)
+				if err != nil || (!valid && !noKey) {
+					return "", nil, errors.New("unsupported MegaPlay media resource directive")
+				}
+			}
+			if match != nil {
 				name, err := add(match[1], extension)
 				if err != nil {
 					return "", nil, err
 				}
 				lines[i] = strings.Replace(line, match[0], `URI="`+name+`"`, 1)
 			}
+		case exact && strings.HasPrefix(line, "#EXT") && resourceAttrRE.MatchString(line):
+			return "", nil, errors.New("unsupported MegaPlay media resource directive")
 		case line != "" && !strings.HasPrefix(line, "#"):
 			if !pending {
 				return "", nil, errors.New("MegaPlay segment has no duration")

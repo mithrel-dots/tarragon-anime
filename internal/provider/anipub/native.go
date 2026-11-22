@@ -70,27 +70,21 @@ func (c *Client) nativeStreams(ctx context.Context, episode Episode, translation
 		return nil, fmt.Errorf("load MegaPlay embed: %w", err)
 	}
 	fetch := c.resource
-	if strings.HasPrefix(episode.Value, "mal:") {
+	exact := strings.HasPrefix(episode.Value, "mal:")
+	if exact {
 		initial, _ := url.Parse(embed) // playerEmbed already validated this URL.
 		final, err := malPlayerURL(finalEmbed, episode, translation)
 		if err != nil || initial.Scheme != final.Scheme || !strings.EqualFold(initial.Host, final.Host) {
 			return nil, errMALIdentity
 		}
-		// The verified player names the source ID; a redirected API URL may change it.
-		fetch = func(ctx context.Context, endpoint string, headers map[string]string) ([]byte, string, error) {
-			body, finalURL, err := c.resource(ctx, endpoint, headers)
-			if err == nil && finalURL != endpoint {
-				return nil, "", errMALIdentity
-			}
-			return body, finalURL, err
-		}
+		fetch = c.exactResource
 	}
 	source, err := megaplay.ResolveSource(ctx, fetch, page, finalEmbed, translation, userAgent)
 	if err != nil {
 		return nil, err
 	}
 	stream := Stream{URL: source.URL, Source: "native", Headers: source.Headers, Subtitle: source.Subtitle}
-	stream, err = c.prepareStream(ctx, stream, quality, translation, source.Cipher)
+	stream, err = c.prepareStream(ctx, stream, quality, translation, source.Cipher, exact)
 	if err != nil {
 		return nil, err
 	}
@@ -99,13 +93,32 @@ func (c *Client) nativeStreams(ctx context.Context, episode Episode, translation
 
 // prepareStream selects the requested rendition and audio, then publishes the
 // normalized playlists through the client's loopback proxy.
-func (c *Client) prepareStream(ctx context.Context, stream Stream, quality, translation string, codec *megaplay.Cipher) (Stream, error) {
-	playlists, resources, err := megaplay.Prepare(ctx, c.resource, stream.URL, stream.Headers, quality, translation, codec)
+func (c *Client) prepareStream(ctx context.Context, stream Stream, quality, translation string, codec *megaplay.Cipher, exact bool) (Stream, error) {
+	fetch := c.resource
+	if exact {
+		fetch = c.exactResource
+	}
+	playlists, resources, err := megaplay.Prepare(ctx, fetch, stream.URL, stream.Headers, quality, translation, codec, exact)
 	if err != nil {
 		return Stream{}, err
 	}
-	stream.URL, err = c.publish(ctx, playlists, resources, stream.Headers)
+	if exact && stream.Subtitle != "" {
+		resources["subtitle"] = stream.Subtitle
+	}
+	stream.URL, err = c.publish(ctx, playlists, resources, stream.Headers, exact)
+	if err == nil && exact && stream.Subtitle != "" {
+		stream.Subtitle = strings.TrimSuffix(stream.URL, "stream.m3u8") + "subtitle"
+	}
 	return stream, err
+}
+
+// A source request or media playlist redirect can replace the episode chosen by the verified player.
+func (c *Client) exactResource(ctx context.Context, endpoint string, headers map[string]string) ([]byte, string, error) {
+	body, finalURL, err := c.resource(ctx, endpoint, headers)
+	if err == nil && finalURL != endpoint {
+		return nil, "", errMALIdentity
+	}
+	return body, finalURL, err
 }
 
 func (c *Client) resource(ctx context.Context, endpoint string, headers map[string]string) ([]byte, string, error) {

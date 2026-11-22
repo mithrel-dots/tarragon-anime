@@ -26,7 +26,7 @@ func (c *Client) resolveMegaPlay(ctx context.Context, target embedTarget) (Strea
 	if err != nil {
 		return Stream{}, err
 	}
-	playlists, resources, err := megaplay.Prepare(ctx, c.fetch, source.URL, source.Headers, target.quality, target.translation, source.Cipher)
+	playlists, resources, err := megaplay.Prepare(ctx, c.fetch, source.URL, source.Headers, target.quality, target.translation, source.Cipher, false)
 	if err != nil {
 		return Stream{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -138,6 +139,9 @@ func TestMALStreamsKeepPlayerIdentityThroughResolution(t *testing.T) {
 			} else {
 				if err != nil || len(streams) != 1 || streams[0].URL == stale || sources.Load() != 1 {
 					t.Fatalf("exact resolution = %+v, %v (sources=%d)", streams, err, sources.Load())
+				}
+				if !strings.HasPrefix(streams[0].Subtitle, strings.TrimSuffix(streams[0].URL, "stream.m3u8")) {
+					t.Fatalf("subtitle did not use the exact stream relay: %q", streams[0].Subtitle)
 				}
 				resp, err := http.Get(streams[0].URL)
 				if err != nil {

@@ -456,7 +456,7 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 		if err == nil {
 			var prepared Stream
 			for _, stream := range streams {
-				prepared, err = c.prepareStream(ctx, stream, quality, translation, nil)
+				prepared, err = c.prepareStream(ctx, stream, quality, translation, nil, false)
 				if err == nil {
 					streams = []Stream{prepared}
 					break

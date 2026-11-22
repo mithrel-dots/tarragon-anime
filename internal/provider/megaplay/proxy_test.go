@@ -30,6 +30,10 @@ func TestProxyRelaysOnlyPublishedMediaWithPlaybackContext(t *testing.T) {
 			http.Error(w, "gone", http.StatusGone)
 			return
 		}
+		if r.URL.Path == "/captions.vtt" {
+			io.WriteString(w, "WEBVTT\n")
+			return
+		}
 		w.Header().Set("Content-Type", "image/jpeg")
 		http.ServeContent(w, r, "segment.jpg", time.Time{}, bytes.NewReader(payload))
 	}))
@@ -48,8 +52,8 @@ func TestProxyRelaysOnlyPublishedMediaWithPlaybackContext(t *testing.T) {
 	}
 	stream, err := proxy.Publish(t.Context(),
 		map[string]string{"stream.m3u8": "master", "video.m3u8": "video"},
-		map[string]string{"0.ts": upstream.URL + "/0.jpg", "1.key": upstream.URL + "/1.html", "2.mp4": upstream.URL + "/2.js", "3.ts": upstream.URL + "/gone.jpg"},
-		map[string]string{"Referer": "https://megaplay.test/", "User-Agent": "fixture-agent", "Cookie": "private"})
+		map[string]string{"0.ts": upstream.URL + "/0.jpg", "1.key": upstream.URL + "/1.html", "2.mp4": upstream.URL + "/2.js", "3.ts": upstream.URL + "/gone.jpg", "subtitle": upstream.URL + "/captions.vtt"},
+		map[string]string{"Referer": "https://megaplay.test/", "User-Agent": "fixture-agent", "Cookie": "private"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +69,7 @@ func TestProxyRelaysOnlyPublishedMediaWithPlaybackContext(t *testing.T) {
 		{http.MethodHead, "0.ts", "", http.StatusOK, "video/mp2t", ""},
 		{http.MethodGet, "1.key", "", http.StatusOK, "application/octet-stream", string(payload)},
 		{http.MethodGet, "2.mp4", "", http.StatusOK, "video/mp4", string(payload)},
+		{http.MethodGet, "subtitle", "", http.StatusOK, "application/octet-stream", "WEBVTT\n"},
 		{http.MethodGet, "3.ts", "", http.StatusBadGateway, "", ""},
 		{http.MethodGet, "4.ts", "", http.StatusNotFound, "", ""},
 		{http.MethodPost, "0.ts", "", http.StatusMethodNotAllowed, "", ""},
@@ -96,7 +101,7 @@ func TestProxyBoundsEntriesAndClose(t *testing.T) {
 	resources := map[string]string{"segment.ts": proxy.baseURL + "/unknown"}
 	var first, last string
 	for i := 0; i <= maxProxyEntries; i++ {
-		last, err = proxy.Publish(t.Context(), playlists, resources, nil)
+		last, err = proxy.Publish(t.Context(), playlists, resources, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +143,7 @@ func TestPublishRechecksCancellationAfterLocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	if _, err := proxy.Publish(t.Context(), map[string]string{"stream.m3u8": "winner"}, nil, nil); err != nil {
+	if _, err := proxy.Publish(t.Context(), map[string]string{"stream.m3u8": "winner"}, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -146,7 +151,7 @@ func TestPublishRechecksCancellationAfterLocking(t *testing.T) {
 	proxy.mu.Lock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := proxy.Publish(ctx, map[string]string{"stream.m3u8": "loser"}, nil, nil)
+		_, err := proxy.Publish(ctx, map[string]string{"stream.m3u8": "loser"}, nil, nil, false)
 		done <- err
 	}()
 	cancel()

@@ -315,10 +315,10 @@ func TestProxyCancellationAndClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	playlists := map[string]string{"stream.m3u8": "playlist"}
-	if _, err := c.publish(ctx, playlists, nil, nil); !errors.Is(err, context.Canceled) || c.proxy != nil {
+	if _, err := c.publish(ctx, playlists, nil, nil, false); !errors.Is(err, context.Canceled) || c.proxy != nil {
 		t.Fatalf("cancelled publication created a proxy: %v", err)
 	}
-	published, err := c.publish(t.Context(), playlists, nil, nil)
+	published, err := c.publish(t.Context(), playlists, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestProxyCancellationAndClose(t *testing.T) {
 	if _, err := http.Get(published); err == nil {
 		t.Fatal("closed client kept serving its proxy")
 	}
-	if _, err := c.publish(t.Context(), playlists, nil, nil); err == nil {
+	if _, err := c.publish(t.Context(), playlists, nil, nil, false); err == nil {
 		t.Fatal("closed client reopened the proxy")
 	}
 }

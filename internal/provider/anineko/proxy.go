@@ -25,7 +25,7 @@ func (c *Client) publish(ctx context.Context, playlists, resources, headers map[
 		}
 		c.proxy = proxy
 	}
-	return c.proxy.Publish(ctx, playlists, resources, headers)
+	return c.proxy.Publish(ctx, playlists, resources, headers, false)
 }
 
 // Close releases the local media proxy. A closed client publishes no streams.
