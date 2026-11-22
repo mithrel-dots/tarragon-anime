@@ -62,8 +62,11 @@ func command(args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := (openBrowser{}).Open(url); err != nil {
+			return err
+		}
 		fmt.Println("Opening AniList sign-in")
-		return openBrowser{}.Open(url)
+		return nil
 	case "auth":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: tarragon-anime auth <callback-uri>")
@@ -118,10 +121,19 @@ type openBrowser struct{}
 func (openBrowser) Open(url string) error {
 	// xdg-open may echo the OAuth URL, which contains the state.
 	cmd := exec.Command("xdg-open", url)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("run xdg-open: %w", err)
+	err := cmd.Start()
+	if err == nil {
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		// shortcut: some openers stay alive with the browser; reporting later failures needs a launch acknowledgement.
+		select {
+		case err = <-exited:
+		case <-time.After(time.Second):
+		}
 	}
-	go cmd.Wait()
+	if err != nil {
+		return fmt.Errorf("could not launch the default browser")
+	}
 	return nil
 }
 
