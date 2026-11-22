@@ -39,20 +39,24 @@ func DefaultDir() (string, error) {
 }
 
 func (c *Cache) Get(ctx context.Context, mediaID int, imageURL string) (string, error) {
-	if strings.TrimSpace(imageURL) == "" {
-		return "", nil
-	}
 	if mediaID <= 0 {
 		return "", fmt.Errorf("invalid AniList media ID %d", mediaID)
 	}
-	if err := os.MkdirAll(c.dir, 0o700); err != nil {
-		return "", fmt.Errorf("create preview cache: %w", err)
-	}
 	path := filepath.Join(c.dir, strconv.Itoa(mediaID)+".jpg")
+	// Check disk first: the context limits downloads, including after a batch expires.
 	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
 		return path, nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("stat preview cache: %w", err)
+	}
+	if strings.TrimSpace(imageURL) == "" {
+		return "", nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return "", fmt.Errorf("create preview cache: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)

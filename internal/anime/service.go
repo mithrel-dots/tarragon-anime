@@ -59,6 +59,8 @@ type syncClient interface {
 	Viewer(context.Context) (anilist.Viewer, error)
 }
 
+const previewBudget = time.Second
+
 type previewCache interface {
 	Get(context.Context, int, string) (string, error)
 }
@@ -274,12 +276,17 @@ func (s *Service) List(ctx context.Context, status string) ([]ListItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	previewCtx, cancel := context.WithTimeout(ctx, previewBudget)
+	defer cancel()
 	result := make([]ListItem, 0, len(items))
 	for _, item := range items {
-		media := s.cacheMedia(ctx, item.Media)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		media := s.cacheMedia(ctx, previewCtx, item.Media)
 		result = append(result, ListItem{Media: media, Status: item.Status, Progress: item.Progress})
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 func (s *Service) SetListStatus(ctx context.Context, mediaID int, status string) error {
@@ -321,11 +328,16 @@ func (s *Service) Search(ctx context.Context, query string) ([]Media, error) {
 		}
 		return nil, err
 	}
+	previewCtx, cancel := context.WithTimeout(ctx, previewBudget)
+	defer cancel()
 	result := make([]Media, 0, len(items))
 	for _, item := range items {
-		result = append(result, s.cacheMedia(ctx, item))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result = append(result, s.cacheMedia(ctx, previewCtx, item))
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 func (s *Service) cachedSearch(ctx context.Context, query string) ([]Media, error) {
@@ -343,15 +355,18 @@ func (s *Service) cachedSearch(ctx context.Context, query string) ([]Media, erro
 	return result, nil
 }
 
-func (s *Service) cacheMedia(ctx context.Context, item anilist.Media) Media {
+func (s *Service) cacheMedia(ctx, previewCtx context.Context, item anilist.Media) Media {
 	media := mediaFromAniList(item)
-	if s.preview != nil && item.CoverURL != "" {
-		path, err := s.preview.Get(ctx, item.ID, item.CoverURL)
-		if err != nil {
-			s.logger.Printf("cache preview media_id=%d: %v", item.ID, err)
-		} else {
+	if s.preview != nil {
+		path, err := s.preview.Get(previewCtx, item.ID, item.CoverURL)
+		if err == nil {
 			media.CoverURL = path
+		} else if previewCtx.Err() == nil {
+			s.logger.Printf("cache preview media_id=%d: %v", item.ID, err)
 		}
+	}
+	if ctx.Err() != nil {
+		return media
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
@@ -821,6 +836,8 @@ func (s *Service) PullSync(ctx context.Context) {
 		s.logger.Printf("read AniList history: %v", err)
 		return
 	}
+	previewCtx, cancel := context.WithTimeout(ctx, previewBudget)
+	defer cancel()
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return
@@ -847,7 +864,7 @@ func (s *Service) PullSync(ctx context.Context) {
 				}
 			}
 		}
-		s.cacheMedia(ctx, item.Media)
+		s.cacheMedia(ctx, previewCtx, item.Media)
 		if err := s.state.SaveProgress(ctx, store.Progress{
 			MediaID: item.Media.ID, Episode: item.Progress, Complete: true,
 		}); err != nil {
