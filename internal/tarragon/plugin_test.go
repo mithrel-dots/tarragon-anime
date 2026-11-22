@@ -11,6 +11,7 @@ import (
 
 type fakeAnimeService struct {
 	played    anime.Episode
+	numbered  anime.Episode
 	resumed   int
 	signedIn  bool
 	loggedIn  bool
@@ -72,7 +73,10 @@ func (f *fakeAnimeService) Episodes(context.Context, int) ([]anime.Episode, erro
 	return []anime.Episode{{MediaID: 154587, Number: 4, Title: "Frieren - Episode 4"}}, nil
 }
 
-func (f *fakeAnimeService) Play(context.Context, int, int) error { return nil }
+func (f *fakeAnimeService) Play(_ context.Context, mediaID, number int) error {
+	f.numbered = anime.Episode{MediaID: mediaID, Number: number}
+	return nil
+}
 
 func (f *fakeAnimeService) PlayEpisode(_ context.Context, episode anime.Episode) error {
 	f.played = episode
@@ -108,6 +112,46 @@ func TestPluginRejectsStaleSelection(t *testing.T) {
 	success, _ := plugin.Select(t.Context(), Message{QueryID: "old", ResultID: "episode:1:1", Action: "play"})
 	if success {
 		t.Fatal("Select() accepted stale selection")
+	}
+}
+
+func TestPluginPlaysNumberedRequestOnlyOnRegisteredSelection(t *testing.T) {
+	service := &fakeAnimeService{}
+	plugin := NewPlugin(service, "anime", "", "", log.New(io.Discard, "", 0))
+	plugin.Request(t.Context(), "superseded", "play 154587 4")
+	payload := plugin.Request(t.Context(), "current", "play 154587 4")
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	plugin.Request(cancelled, "cancelled", "play 154587 4")
+	if len(payload.Results) != 1 || payload.Results[0].ID != "episode:154587:4" ||
+		len(payload.Results[0].Actions) != 1 || payload.Results[0].Actions[0].Name != "play" {
+		t.Fatalf("numbered suggestion = %#v", payload.Results)
+	}
+	for _, message := range []Message{
+		{QueryID: "superseded", ResultID: "episode:154587:4", Action: "play"},
+		{QueryID: "cancelled", ResultID: "episode:154587:4", Action: "play"},
+		{QueryID: "current", ResultID: "episode:154587:5", Action: "play"},
+		{QueryID: "current", ResultID: "episode:154587:4", Action: "resume"},
+		{QueryID: "current", ResultID: "episode:154587:4", Action: "play", Plugin: "other"},
+	} {
+		if success, _ := plugin.Select(t.Context(), message); success {
+			t.Errorf("accepted invalid selection: %+v", message)
+		}
+	}
+	if service.numbered.Number != 0 || service.played.Number != 0 || service.resumed != 0 {
+		t.Fatal("request or invalid selection triggered playback")
+	}
+	message := Message{QueryID: "current", ResultID: payload.Results[0].ID, Action: "play"}
+	if success, text := plugin.Select(t.Context(), message); !success || text != "Started playback" {
+		t.Fatalf("Select() = %t, %q", success, text)
+	}
+	if service.numbered.MediaID != 154587 || service.numbered.Number != 4 || service.played.Number != 0 {
+		t.Fatalf("unexpected playback: numbered=%+v listed=%+v", service.numbered, service.played)
+	}
+	service.numbered = anime.Episode{}
+	plugin.Request(t.Context(), "current", "play 154587 0")
+	if success, _ := plugin.Select(t.Context(), message); success || service.numbered.Number != 0 {
+		t.Fatal("invalid replacement left the old playback selection available")
 	}
 }
 

@@ -29,8 +29,14 @@ type animeService interface {
 // selection records what an atomic action should act on, because Tarragon only
 // returns a result ID when an action is invoked.
 type selection struct {
-	episode anime.Episode
-	mediaID int
+	episode  anime.Episode
+	mediaID  int
+	numbered bool
+}
+
+type requestSelections struct {
+	queryID string
+	results map[string]selection
 }
 
 type Plugin struct {
@@ -39,8 +45,8 @@ type Plugin struct {
 	pluginID    string
 	queryPrefix string
 
-	mu         sync.Mutex
-	selections map[string]map[string]selection
+	mu      sync.Mutex
+	current *requestSelections
 }
 
 func NewPlugin(service animeService, pluginID, prefix, prefixSymbol string, logger *log.Logger) *Plugin {
@@ -58,11 +64,25 @@ func NewPlugin(service animeService, pluginID, prefix, prefixSymbol string, logg
 	}
 	return &Plugin{
 		service: service, logger: logger, pluginID: pluginID, queryPrefix: prefix,
-		selections: make(map[string]map[string]selection),
 	}
 }
 
 func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
+	request := &requestSelections{queryID: queryID}
+	p.mu.Lock()
+	if ctx.Err() == nil && queryID != "" {
+		p.current = request
+	}
+	p.mu.Unlock()
+	selections := make(map[string]selection)
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.current == request && ctx.Err() == nil {
+			request.results = selections
+		}
+	}()
+
 	query, err := anime.ParseQuery(text)
 	if err != nil {
 		return errorPayload(err)
@@ -70,13 +90,12 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 	switch query.Command {
 	case anime.CommandSearch:
 		if strings.TrimSpace(query.Text) == "" {
-			return p.continueWatching(ctx, queryID)
+			return p.continueWatching(ctx, selections)
 		}
 		media, err := p.service.Search(ctx, query.Text)
 		if err != nil {
 			return errorPayload(err)
 		}
-		selections := make(map[string]selection, len(media))
 		results := make([]Result, 0, len(media))
 		for index, item := range media {
 			description := item.Format
@@ -92,14 +111,12 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 				Actions: p.mediaActions(item.ID),
 			})
 		}
-		p.storeSelection(queryID, selections)
 		return Payload{Results: results}
 	case anime.CommandEpisodes:
 		episodes, err := p.service.Episodes(ctx, query.MediaID)
 		if err != nil {
 			return errorPayload(err)
 		}
-		selections := make(map[string]selection, len(episodes))
 		results := make([]Result, 0, len(episodes))
 		for index, episode := range episodes {
 			selections[episode.ResultID()] = selection{episode: episode}
@@ -109,7 +126,6 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 				Category: "anime", Actions: []Action{{Name: "play"}},
 			})
 		}
-		p.storeSelection(queryID, selections)
 		return Payload{Results: results}
 	case anime.CommandList:
 		if !p.service.SignedIn() {
@@ -119,7 +135,6 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 		if err != nil {
 			return errorPayload(err)
 		}
-		selections := make(map[string]selection, len(items))
 		results := make([]Result, 0, len(items))
 		for index, item := range items {
 			resultID := fmt.Sprintf("media:%d", item.Media.ID)
@@ -131,7 +146,6 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 				PreviewPath: item.Media.CoverURL, Actions: p.mediaActions(item.Media.ID),
 			})
 		}
-		p.storeSelection(queryID, selections)
 		return Payload{Results: results}
 	case anime.CommandLogin:
 		return Payload{Results: []Result{p.accountResult(ctx, 1)}}
@@ -148,10 +162,13 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 			Icon: "system-users", Category: "anime", Actions: []Action{{Name: "logout"}},
 		}}}
 	case anime.CommandPlay:
-		if err := p.service.Play(ctx, query.MediaID, query.Episode); err != nil {
-			return errorPayload(err)
-		}
-		return Payload{Results: []Result{{ID: "playback:started", Label: "Started playback", Category: "anime"}}}
+		episode := anime.Episode{MediaID: query.MediaID, Number: query.Episode}
+		selections[episode.ResultID()] = selection{episode: episode, numbered: true}
+		return Payload{Results: []Result{{
+			ID: episode.ResultID(), Label: fmt.Sprintf("Play episode %d", episode.Number),
+			Description: fmt.Sprintf("AniList %d", episode.MediaID), Score: 1, Icon: "media-playback-start",
+			Category: "anime", Actions: []Action{{Name: "play"}},
+		}}}
 	default:
 		return errorPayload(fmt.Errorf("unsupported query"))
 	}
@@ -182,11 +199,17 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 		return false, fmt.Sprintf("Unsupported action %q", message.Action)
 	}
 	p.mu.Lock()
-	results := p.selections[message.QueryID]
+	var results map[string]selection
+	if p.current != nil && p.current.queryID == message.QueryID {
+		results = p.current.results
+	}
 	target, ok := results[message.ResultID]
 	p.mu.Unlock()
 	if !ok {
 		return false, "Selection is stale; search again"
+	}
+	if (message.Action == "play") != (target.episode.Number > 0) {
+		return false, "Action is unavailable for this result"
 	}
 	if message.Action == "watching" || message.Action == "planning" || message.Action == "completed" {
 		status := animeStatus(message.Action)
@@ -208,19 +231,24 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 		}
 		return true, "Resumed playback"
 	}
-	if err := p.service.PlayEpisode(ctx, target.episode); err != nil {
+	var err error
+	if target.numbered {
+		err = p.service.Play(ctx, target.episode.MediaID, target.episode.Number)
+	} else {
+		err = p.service.PlayEpisode(ctx, target.episode)
+	}
+	if err != nil {
 		p.logger.Printf("playback failed result_id=%s error=%v", message.ResultID, err)
 		return false, err.Error()
 	}
 	return true, "Started playback"
 }
 
-func (p *Plugin) continueWatching(ctx context.Context, queryID string) Payload {
+func (p *Plugin) continueWatching(ctx context.Context, selections map[string]selection) Payload {
 	entries, err := p.service.ContinueWatching(ctx, 20)
 	if err != nil {
 		return errorPayload(err)
 	}
-	selections := make(map[string]selection, len(entries))
 	results := make([]Result, 0, len(entries))
 	for index, entry := range entries {
 		resultID := fmt.Sprintf("media:%d", entry.MediaID)
@@ -243,7 +271,6 @@ func (p *Plugin) continueWatching(ctx context.Context, queryID string) Payload {
 	// Surfacing account state here keeps progress synchronization discoverable
 	// without requiring the user to know the login command.
 	results = append(results, p.accountResult(ctx, resultScore(len(results))))
-	p.storeSelection(queryID, selections)
 	return Payload{Results: results}
 }
 
@@ -303,18 +330,6 @@ func (p *Plugin) accountResult(ctx context.Context, score float64) Result {
 		ID: "auth:status", Label: "AniList connected", Description: description,
 		Score: score, Icon: "system-users", Category: "anime",
 	}
-}
-
-func (p *Plugin) storeSelection(queryID string, selection map[string]selection) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.selections) >= 128 {
-		for key := range p.selections {
-			delete(p.selections, key)
-			break
-		}
-	}
-	p.selections[queryID] = selection
 }
 
 func resultScore(index int) float64 {
