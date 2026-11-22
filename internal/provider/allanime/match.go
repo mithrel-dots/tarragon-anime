@@ -15,25 +15,25 @@ var (
 
 func (c *Client) Match(ctx context.Context, mediaID int, aliases []string, translation string) (Anime, error) {
 	queries := uniqueAliases(aliases)
-	var titleMatches map[string]Anime
+	titleMatches := make(map[string]Anime)
+	conflicts := make(map[string]bool)
 	for _, query := range queries {
 		results, err := c.Search(ctx, query, translation)
 		if err != nil {
 			return Anime{}, err
 		}
 		for _, candidate := range results {
-			if candidate.AniListID == mediaID {
-				return candidate, nil
-			}
-			if matchesAlias(candidate, queries) {
-				if titleMatches == nil {
-					titleMatches = make(map[string]Anime)
+			if candidate.AniListID != 0 {
+				if candidate.AniListID == mediaID {
+					return candidate, nil
 				}
+				conflicts[candidate.ID] = true
+				delete(titleMatches, candidate.ID)
+				continue
+			}
+			if !conflicts[candidate.ID] && matchesAlias(candidate, queries) {
 				titleMatches[candidate.ID] = candidate
 			}
-		}
-		if len(titleMatches) > 0 {
-			break
 		}
 	}
 	if len(titleMatches) == 1 {

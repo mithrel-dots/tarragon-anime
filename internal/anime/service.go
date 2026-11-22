@@ -1319,8 +1319,13 @@ func (s *Service) resolveProvider(ctx context.Context, media anilist.Media, name
 	if client == nil {
 		return provider.Anime{}, fmt.Errorf("provider %q is unavailable", name)
 	}
+	mappingKey := name
+	if name == "allanime" {
+		// Older entries may have been matched despite a conflicting AniList ID.
+		mappingKey = "allanime:v2"
+	}
 	if s.state != nil {
-		providerID, found, err := s.state.ProviderMapping(ctx, mediaID, name)
+		providerID, found, err := s.state.ProviderMapping(ctx, mediaID, mappingKey)
 		if err != nil {
 			s.logger.Printf("provider mapping media_id=%d reason=mapping_load_failed", mediaID)
 		} else if found {
@@ -1340,7 +1345,7 @@ func (s *Service) resolveProvider(ctx context.Context, media anilist.Media, name
 		return provider.Anime{}, ctx.Err()
 	}
 	if s.state != nil {
-		if err := s.state.SaveProviderMapping(ctx, mediaID, name, match.ID); err != nil {
+		if err := s.state.SaveProviderMapping(ctx, mediaID, mappingKey, match.ID); err != nil {
 			s.logger.Printf("provider mapping media_id=%d reason=mapping_save_failed", mediaID)
 		}
 	}
@@ -1395,6 +1400,9 @@ func (s *Service) providerEpisode(ctx context.Context, media anilist.Media, name
 		}
 		selected, err = lookup.LookupEpisode(ctx, providerAnime, number, s.config.Translation)
 		if err != nil {
+			if episode, reason, ok, lookupErr := s.malEpisode(ctx, media, name, number); ok && lookupErr == nil {
+				return episode, reason, nil
+			}
 			return Episode{}, "episode_unavailable", err
 		}
 		if selected.Number != number || selected.ShowID == "" || selected.Value == "" {

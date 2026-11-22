@@ -258,6 +258,7 @@ func TestLookupEpisodeDoesNotGuessOpaqueOrConflictingRoutes(t *testing.T) {
 		{"conflicting shows", `{"local":{"link":"src=/play/61316/1/sub","ep":[{"link":"src=/play/123/2/sub"}]}}`},
 		{"conflict hidden by duplicate number", `{"local":{"link":"src=/play/61316/1/sub","ep":[{"link":"src=/play/123/1/sub"}]}}`},
 		{"missing first link", `{"local":{"ep":[{"link":"src=/play/61316/2/sub"}]}}`},
+		{"missing first link with conflicting shows", `{"local":{"ep":[{"link":"src=/play/61316/2/sub"},{"link":"src=/play/123/3/sub"}]}}`},
 		{"malformed link", `{"local":{"link":"src=/play/61316/1/sub","ep":[{"link":"unrecognized"}]}}`},
 		{"mixed route types", `{"local":{"link":"src=/play/61316/1/sub","ep":[{"link":"src=/video/107259/sub"}]}}`},
 		{"zero show ID", `{"local":{"link":"src=/play/0/1/sub"}}`},
@@ -269,8 +270,30 @@ func TestLookupEpisodeDoesNotGuessOpaqueOrConflictingRoutes(t *testing.T) {
 			defer server.Close()
 			c := NewClientWithBaseURL(server.Client(), server.URL)
 			defer c.Close()
-			if episode, err := c.LookupEpisode(t.Context(), Anime{ID: "8327"}, 19, "sub"); err == nil {
+			show := Anime{ID: "8327"}
+			if episode, err := c.LookupEpisode(t.Context(), show, 19, "sub"); err == nil {
 				t.Fatalf("guessed missing route: %+v", episode)
+			}
+			if test.name == "missing first link" {
+				want := Episode{ShowID: "61316", Number: 2, Value: "2"}
+				if episode, err := c.LookupEpisode(t.Context(), show, 2, "sub"); err != nil || episode != want {
+					t.Fatalf("unanchored consistent route = %+v, %v, want %+v", episode, err, want)
+				}
+			}
+			if test.name == "missing first link with conflicting shows" {
+				if episode, err := c.LookupEpisode(t.Context(), show, 2, "sub"); err == nil {
+					t.Fatalf("guessed unanchored conflicting route: %+v", episode)
+				}
+			}
+			if test.name == "conflicting shows" {
+				episodes, err := c.Episodes(t.Context(), show, "sub")
+				want := []Episode{{ShowID: "61316", Number: 1, Value: "1"}}
+				if err != nil || !reflect.DeepEqual(episodes, want) {
+					t.Fatalf("mixed catalogue = %+v, %v, want %+v", episodes, err, want)
+				}
+				if episode, err := c.LookupEpisode(t.Context(), show, 2, "sub"); err == nil {
+					t.Fatalf("returned foreign listed route: %+v", episode)
+				}
 			}
 		})
 	}

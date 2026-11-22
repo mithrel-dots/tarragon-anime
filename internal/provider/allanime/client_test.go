@@ -68,6 +68,51 @@ func TestSearchReadsMetadataNatively(t *testing.T) {
 	}
 }
 
+func TestMatchChecksAniListIDsAcrossAliases(t *testing.T) {
+	const (
+		unknown  = `{"_id":"fallback","name":"Frieren"}`
+		conflict = `{"_id":"fallback","name":"Frieren","aniListId":99}`
+		exact    = `{"_id":"exact","name":"Unrelated title","aniListId":"154587"}`
+	)
+	for _, tt := range []struct {
+		name, first, second, want string
+	}{
+		{name: "conflicting title", first: conflict},
+		{name: "unknown title", first: unknown, want: "fallback"},
+		{name: "exact id", first: conflict + "," + exact, want: "exact"},
+		{name: "valid fallback alongside conflict", first: conflict + `,{"_id":"other","name":"Frieren"}`, want: "other"},
+		{name: "exact id in later alias", first: unknown, second: exact, want: "exact"},
+		{name: "conflict in later alias", first: unknown, second: conflict},
+		{name: "conflicting id stays rejected", first: conflict, second: unknown},
+		{name: "unknown title in later alias", second: unknown, want: "fallback"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Variables struct {
+						Search struct{ Query string }
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				edges := tt.first
+				if request.Variables.Search.Query == "Sousou no Frieren" {
+					edges = tt.second
+				}
+				_, _ = io.WriteString(w, `{"data":{"shows":{"edges":[`+edges+`]}}}`)
+			}))
+			defer server.Close()
+			client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")
+			got, err := client.Match(t.Context(), 154587, []string{"Frieren", "Sousou no Frieren"}, "sub")
+			if got.ID != tt.want || (err == nil) != (tt.want != "") {
+				t.Fatalf("Match() = %+v, %v; want show ID %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestEpisodesReadsMetadataNatively(t *testing.T) {
 	server := graphQLServer(t, `{"data":{"show":{"_id":"abc","availableEpisodesDetail":{"sub":["3","1","2","special"]}}}}`)
 	client := NewClientWithEndpoints(server.Client(), server.URL, "https://web.test")

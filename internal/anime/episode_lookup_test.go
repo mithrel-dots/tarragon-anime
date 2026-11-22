@@ -148,6 +148,10 @@ func (p malLookupTestProvider) LookupMALEpisode(ctx context.Context, malID, numb
 	return p.lookup(ctx, malID, number, translation)
 }
 
+func (p malLookupTestProvider) LookupEpisode(context.Context, provider.Anime, int, string) (provider.Episode, error) {
+	return provider.Episode{}, errors.New("no explicit episode route")
+}
+
 func TestProviderRaceUsesMALForCatalogueMisses(t *testing.T) {
 	for _, test := range []struct {
 		name, reason      string
@@ -246,6 +250,7 @@ func TestProviderRaceUsesMALForUnusableCatalogues(t *testing.T) {
 	}{
 		{name: "empty catalogue", episodesErr: errors.New("no episodes")},
 		{name: "no listed episodes"},
+		{name: "catalogue lacks requested route", episodes: []provider.Episode{{ShowID: "54492", Number: 1, Value: "1"}}},
 		{name: "unavailable player", episodesErr: errors.New("no episodes"), lookupErr: errors.New("not available"), reason: "episodes_failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

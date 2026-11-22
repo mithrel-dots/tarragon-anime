@@ -110,6 +110,28 @@ func TestPlaybackFallsBackWhenProviderCatalogueFails(t *testing.T) {
 	}
 }
 
+func TestResolveProviderRematchesLegacyAllAnimeMapping(t *testing.T) {
+	state := newMemoryState()
+	if err := state.SaveProviderMapping(t.Context(), 154587, "allanime", "legacy-show"); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	service := NewServiceWithProviders(nil, map[string]provider.Client{
+		"allanime": stackTestProvider{name: "allanime", calls: &calls},
+	}, nil, state, nil, nil, DefaultConfig(), nil)
+	t.Cleanup(service.Close)
+
+	for range 2 {
+		match, err := service.resolveProvider(t.Context(), anilist.Media{ID: 154587, Title: "Frieren"}, "allanime")
+		if err != nil || match.ID != "allanime-show" {
+			t.Fatalf("resolveProvider() = %+v, %v", match, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("Match() called %d times, want one rematch", got)
+	}
+}
+
 func TestEpisodesUseAniListAndResolveProvidersOnlyOnPlayback(t *testing.T) {
 	var first, second []int
 	for number := 23; number > 0; number-- {

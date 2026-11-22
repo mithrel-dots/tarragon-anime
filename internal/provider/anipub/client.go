@@ -241,7 +241,9 @@ func (c *Client) Episodes(ctx context.Context, anime Anime, _ string) ([]Episode
 	seen := map[int]bool{}
 	seenVideos := map[string]bool{}
 	episodes := make([]Episode, 0, len(links))
+	// The separately stored link identifies this catalogue's /play show.
 	directShowID, _, direct := parsePlayLink(details.Local.Link)
+	listedShowID := directShowID
 	for index, link := range links {
 		// Older catalogue entries use opaque video IDs, with episode one
 		// stored separately and the remaining episodes in playback order.
@@ -256,10 +258,21 @@ func (c *Client) Episodes(ctx context.Context, anime Anime, _ string) ([]Episode
 			continue
 		}
 		show, number, ok := parsePlayLink(link)
-		if !ok || show != directShowID {
+		if !ok {
 			direct = false
+			continue
 		}
-		if !ok || seen[number] {
+		if listedShowID == "" {
+			listedShowID = show
+		}
+		if show != listedShowID {
+			if directShowID == "" {
+				return nil, errors.New("AniPub episode list has conflicting show IDs and no first link")
+			}
+			direct = false
+			continue
+		}
+		if seen[number] {
 			continue
 		}
 		seen[number] = true
@@ -355,7 +368,11 @@ func parsePlayLink(raw string) (show string, number int, ok bool) {
 	if match == nil {
 		return "", 0, false
 	}
-	number, err := strconv.Atoi(match[2])
+	showID, err := strconv.Atoi(match[1])
+	if err != nil || showID <= 0 {
+		return "", 0, false
+	}
+	number, err = strconv.Atoi(match[2])
 	if err != nil || number <= 0 {
 		return "", 0, false
 	}
