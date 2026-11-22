@@ -29,6 +29,11 @@ cancellation does not stop that stream. Closing the plugin stops its proxy.
 Episode lists are cached for one minute to avoid repeated catalogue rate limits;
 resolved streams are cached for five minutes and invalidated after playback errors.
 
+Native provider HTTP(S) and MegaPlay relay requests ignore environment proxy
+settings (`HTTP_PROXY` and `HTTPS_PROXY`) and refuse non-public destinations,
+including redirects. The plugin's local playback endpoints still intentionally
+listen on loopback for mpv. Chromium and mpv manage their own outbound requests.
+
 The default provider is still `allanime`; use the configuration above to select
 browser-free playback. `animeflix` and `anineko` also use HTTP-only resolution
 and can be included in `providers` when their upstreams are available.

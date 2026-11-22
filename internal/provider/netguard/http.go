@@ -14,9 +14,10 @@ import (
 
 var ErrDestination = errors.New("provider destination is not public HTTP(S)")
 
-// NewClient copies the HTTP client and guards every standard transport request,
-// including redirects from configured endpoints. Only explicitly injected
-// nonstandard RoundTrippers own their own connection policy (e.g. fixtures).
+// NewClient copies the HTTP client and guards standard HTTP(S) connections,
+// including redirects from configured endpoints. Explicitly injected custom
+// RoundTrippers and TLSNextProto handlers are trusted code; any connections
+// they open independently are subject to their own policy.
 func NewClient(client *http.Client) *http.Client {
 	if client == nil {
 		client = http.DefaultClient
@@ -35,7 +36,7 @@ func NewClient(client *http.Client) *http.Client {
 		direct.Proxy = nil // A proxy could resolve the name and bypass the guarded dial.
 		direct.DialTLS = nil
 		direct.DialTLSContext = nil
-		direct.DialContext = publicDial(net.DefaultResolver.LookupNetIP, (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
+		direct.DialContext = publicDial(net.DefaultResolver.LookupNetIP, (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext)
 		base = direct
 	}
 	copy.Transport = transport{base: base, public: ok}
@@ -122,9 +123,17 @@ func publicDial(
 			}
 		}
 		var last error
-		for _, ip := range ips {
+		deadline, _ := ctx.Deadline()
+		for i, ip := range ips {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// Leave a share of the remaining budget for each later address.
+			now := time.Now()
+			attempt, stop := context.WithDeadline(ctx, now.Add(deadline.Sub(now)/time.Duration(len(ips)-i)))
 			// Dial the checked numeric address; HTTP Host and TLS SNI still use the URL.
-			conn, err := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			conn, err := dial(attempt, network, net.JoinHostPort(ip.Unmap().String(), port))
+			stop()
 			if err == nil {
 				return conn, nil
 			}

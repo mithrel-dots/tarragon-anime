@@ -71,6 +71,73 @@ func TestPublicDialPinsAddressesAndChecksEachResolution(t *testing.T) {
 	}
 }
 
+func TestPublicDialLeavesTimeForLaterAddresses(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		timeout    time.Duration
+		cancelDial bool
+	}{
+		{name: "default budget"},
+		{name: "caller deadline", timeout: 10 * time.Second},
+		{name: "caller cancellation", cancelDial: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.timeout != 0 {
+				var stop context.CancelFunc
+				parent, stop = context.WithTimeout(parent, test.timeout)
+				defer stop()
+			}
+			maxDeadline := time.Now().Add(30 * time.Second)
+			if deadline, ok := parent.Deadline(); ok {
+				maxDeadline = deadline
+			}
+			peer, connected := net.Pipe()
+			defer peer.Close()
+			defer connected.Close()
+			var budget time.Time
+			var calls int
+			connect := publicDial(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+				var ok bool
+				budget, ok = ctx.Deadline()
+				if !ok || budget.After(maxDeadline.Add(time.Second)) {
+					t.Fatalf("unbounded or excessive total budget: %v", budget)
+				}
+				if test.timeout != 0 && !budget.Equal(maxDeadline) {
+					t.Fatalf("total deadline = %v, want caller deadline %v", budget, maxDeadline)
+				}
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8")}, nil
+			}, func(ctx context.Context, _, address string) (net.Conn, error) {
+				calls++
+				deadline, _ := ctx.Deadline()
+				if address == "1.1.1.1:443" {
+					if deadline.IsZero() || !deadline.Before(budget) {
+						t.Fatalf("first attempt got deadline %v, want a share of %v", deadline, budget)
+					}
+					if test.cancelDial {
+						cancel()
+						return nil, ctx.Err()
+					}
+					return nil, context.DeadlineExceeded // Simulate a blackhole without waiting.
+				}
+				if address != "8.8.8.8:443" || ctx.Err() != nil || !deadline.Equal(budget) {
+					t.Fatalf("unexpected fallback: %s deadline=%v err=%v", address, deadline, ctx.Err())
+				}
+				return connected, nil
+			})
+			conn, err := connect(parent, "tcp", "media.test:443")
+			if test.cancelDial {
+				if !errors.Is(err, context.Canceled) || calls != 1 {
+					t.Fatalf("canceled dial made %d attempts and returned %v", calls, err)
+				}
+			} else if conn != connected || err != nil || calls != 2 {
+				t.Fatalf("fallback made %d attempts and returned %v, %v", calls, conn, err)
+			}
+		})
+	}
+}
+
 func TestClientGuardsRedirectsAndDisablesProxy(t *testing.T) {
 	failure := errors.New("original proxy or dial hook must not run")
 	base := &http.Transport{
