@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -54,7 +53,6 @@ type Client struct {
 	now    func() time.Time
 
 	browser Resolver
-	logger  *log.Logger
 
 	cacheMu     sync.Mutex
 	streamCache map[string]streamEntry
@@ -66,7 +64,6 @@ func NewClient(httpClient *http.Client) *Client {
 	}
 	return &Client{
 		http: httpClient, api: defaultAPI, origin: defaultOrigin, now: time.Now,
-		logger:      log.New(io.Discard, "", 0),
 		streamCache: make(map[string]streamEntry),
 	}
 }
@@ -74,14 +71,6 @@ func NewClient(httpClient *http.Client) *Client {
 func NewClientWithEndpoints(httpClient *http.Client, api, origin string) *Client {
 	c := NewClient(httpClient)
 	c.api, c.origin = api, origin
-	return c
-}
-
-// WithLogger reports how a stream was resolved.
-func (c *Client) WithLogger(logger *log.Logger) *Client {
-	if logger != nil {
-		c.logger = logger
-	}
 	return c
 }
 

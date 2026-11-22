@@ -60,7 +60,7 @@ func liveResolver(t *testing.T) *browser.Resolver {
 // one browser so upstream rotation and per-title player differences show up.
 func TestLiveBrowserStreamsAcrossTitles(t *testing.T) {
 	resolver := liveResolver(t)
-	client := NewClient(nil).WithLogger(log.New(os.Stderr, "allanime: ", 0))
+	client := NewClient(nil)
 	client.UseBrowser(resolver)
 
 	titles := []struct {

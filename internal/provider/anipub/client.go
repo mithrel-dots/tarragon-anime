@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -50,9 +49,8 @@ var playLinkRE = regexp.MustCompile(`/play/(\d+)/(\d+)(?:/([a-zA-Z]+))?`)
 var videoLinkRE = regexp.MustCompile(`/video/(\d+)(?:/([a-zA-Z]+))?`)
 
 type Client struct {
-	http   *http.Client
-	base   string
-	logger *log.Logger
+	http *http.Client
+	base string
 
 	browser Resolver
 
@@ -86,18 +84,9 @@ func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
 	return &Client{
 		http:         httpClient,
 		base:         strings.TrimRight(baseURL, "/"),
-		logger:       log.New(io.Discard, "", 0),
 		streamCache:  map[string]streamEntry{},
 		episodeCache: map[string]episodeEntry{},
 	}
-}
-
-// WithLogger attaches a logger for resolution diagnostics.
-func (c *Client) WithLogger(logger *log.Logger) *Client {
-	if logger != nil {
-		c.logger = logger
-	}
-	return c
 }
 
 type searchResult struct {

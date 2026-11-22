@@ -208,10 +208,10 @@ func run() error {
 
 	httpClient := &http.Client{Timeout: 20 * time.Second}
 	aniListClient := anilist.NewClient(httpClient)
-	allAnimeClient := allanime.NewClient(httpClient).WithLogger(logger)
+	allAnimeClient := allanime.NewClient(httpClient)
 	animeFlixClient := animeflix.NewClient(httpClient)
-	aniNekoClient := anineko.NewClient(httpClient).WithLogger(logger)
-	aniPubClient := anipub.NewClient(httpClient).WithLogger(logger)
+	aniNekoClient := anineko.NewClient(httpClient)
+	aniPubClient := anipub.NewClient(httpClient)
 	defer aniNekoClient.Close()
 	defer animeFlixClient.Close()
 	defer aniPubClient.Close()

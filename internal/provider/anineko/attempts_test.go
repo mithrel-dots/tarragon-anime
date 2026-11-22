@@ -61,7 +61,7 @@ func TestStreamsAttemptLogsAndWinnerLifetime(t *testing.T) {
 			httpClient := &http.Client{Jar: jar, Transport: hostTransport{target: server.URL}}
 			var logs bytes.Buffer
 			logger := log.New(&logs, "", 0)
-			client := NewClientWithBaseURL(httpClient, server.URL).WithLogger(logger)
+			client := NewClientWithBaseURL(httpClient, server.URL)
 			defer client.Close()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -179,7 +179,7 @@ func TestAttemptCancellationAndTimeout(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
-			client := NewClientWithBaseURL(httpClient, "https://anineko.test").WithLogger(logger)
+			client := NewClientWithBaseURL(httpClient, "https://anineko.test")
 			defer client.Close()
 			if phase == "before" {
 				cancel(nil)

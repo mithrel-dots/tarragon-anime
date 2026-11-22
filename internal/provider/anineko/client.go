@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -40,7 +39,6 @@ var _ provider.Client = (*Client)(nil)
 type Client struct {
 	http    *http.Client
 	base    string
-	logger  *log.Logger
 	proxyMu sync.Mutex
 	proxy   *megaplay.Proxy
 	closed  bool
@@ -61,19 +59,9 @@ func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
 		baseURL = defaultBaseURL
 	}
 	return &Client{
-		http:   httpClient,
-		base:   strings.TrimRight(baseURL, "/"),
-		logger: log.New(io.Discard, "", 0),
+		http: httpClient,
+		base: strings.TrimRight(baseURL, "/"),
 	}
-}
-
-// WithLogger attaches diagnostics for embed attempts. A failed subtitle or
-// alternate embed should not hide a playable stream from the fallback stack.
-func (c *Client) WithLogger(logger *log.Logger) *Client {
-	if logger != nil {
-		c.logger = logger
-	}
-	return c
 }
 
 type searchResponse struct {
