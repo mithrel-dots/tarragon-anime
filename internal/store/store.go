@@ -402,7 +402,7 @@ func (s *Store) LockSync(ctx context.Context) (func(), error) {
 }
 
 // PendingSyncs binds the credential to the verified viewer and selects intents under LockSync.
-func (s *Store) PendingSyncs(ctx context.Context, credential string, viewerID, limit int) ([]SyncItem, error) {
+func (s *Store) PendingSyncs(ctx context.Context, credential string, viewerID, limit int, keepOlderPeaks bool) ([]SyncItem, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin AniList viewer sync: %w", err)
@@ -422,13 +422,16 @@ func (s *Store) PendingSyncs(ctx context.Context, credential string, viewerID, l
 	if matches == 0 {
 		return nil, fmt.Errorf("AniList credential was previously verified for a different viewer")
 	}
-	_, err = tx.ExecContext(ctx, `
-		DELETE FROM sync_queue AS q WHERE credential = ? AND q.id <= (
-			SELECT c.intent_id FROM sync_completions AS c
-			WHERE c.viewer_id = ? AND c.anilist_id = q.anilist_id
-		)`, credential, viewerID)
-	if err != nil {
-		return nil, fmt.Errorf("retire superseded AniList intents: %w", err)
+	// An older intent discovered after verification may still raise remote progress.
+	if !keepOlderPeaks {
+		_, err = tx.ExecContext(ctx, `
+			DELETE FROM sync_queue AS q WHERE credential = ? AND q.id <= (
+				SELECT c.intent_id FROM sync_completions AS c
+				WHERE c.viewer_id = ? AND c.anilist_id = q.anilist_id
+			)`, credential, viewerID)
+		if err != nil {
+			return nil, fmt.Errorf("retire superseded AniList intents: %w", err)
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `
 		WITH pending AS (
@@ -437,10 +440,10 @@ func (s *Store) PendingSyncs(ctx context.Context, credential string, viewerID, l
 			       ROW_NUMBER() OVER (PARTITION BY q.anilist_id ORDER BY q.id DESC) AS recency
 			FROM sync_viewers AS v JOIN sync_queue AS q ON v.credential = q.credential
 			LEFT JOIN sync_completions AS c ON c.viewer_id = v.viewer_id AND c.anilist_id = q.anilist_id
-			WHERE v.viewer_id = ? AND q.id > COALESCE(c.intent_id, 0)
+			WHERE v.viewer_id = ? AND (? OR q.id > COALESCE(c.intent_id, 0))
 		)
 		SELECT id, anilist_id, episode, peak, attempts FROM pending
-		WHERE recency = 1 ORDER BY updated_at, id LIMIT ?`, viewerID, limit)
+		WHERE recency = 1 ORDER BY updated_at, id LIMIT ?`, viewerID, keepOlderPeaks, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query AniList sync queue: %w", err)
 	}

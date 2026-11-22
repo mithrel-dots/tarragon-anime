@@ -83,7 +83,7 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.EnqueueSync(t.Context(), "first", 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 1, 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.RecordSyncFailure(t.Context(), items[0].ID, "offline"); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), "first", 1, 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 1, 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestStoreResumeEntriesAndSyncQueue(t *testing.T) {
 	if err := state.CompleteSync(t.Context(), 1, items[0]); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(t.Context(), "first", 1, 10)
+	items, err = state.PendingSyncs(t.Context(), "first", 1, 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSyncQueueReplacesIntentByCredentialAndTitle(t *testing.T) {
 	if err := state.EnqueueSync(ctx, "first", 1, 8); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := state.PendingSyncs(ctx, "first", 1, 10)
+	stale, err := state.PendingSyncs(ctx, "first", 1, 10, false)
 	if err != nil || len(stale) != 1 {
 		t.Fatalf("initial intent = %#v, %v", stale, err)
 	}
@@ -148,7 +148,7 @@ func TestSyncQueueReplacesIntentByCredentialAndTitle(t *testing.T) {
 		viewer     int
 		episode    int
 	}{{"first", 1, 3}, {"second", 2, 9}} {
-		items, err := state.PendingSyncs(ctx, test.credential, test.viewer, 10)
+		items, err := state.PendingSyncs(ctx, test.credential, test.viewer, 10, false)
 		if err != nil || len(items) != 1 || items[0].Episode != test.episode || items[0].PeakEpisode != test.episode || items[0].Attempts != 0 || items[0].ID == stale[0].ID {
 			t.Fatalf("pending for %s = %#v, %v; want fresh intent for episode %d", test.credential, items, err, test.episode)
 		}
@@ -353,7 +353,7 @@ func TestMigrateDeployedV2PreservesData(t *testing.T) {
 	if len(entries) != 1 || entries[0].Title != "Migrated" || entries[0].Episode != 7 {
 		t.Fatalf("ResumeEntries() = %#v", entries)
 	}
-	items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
+	items, err := state.PendingSyncs(t.Context(), "first", 1, 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,14 +523,14 @@ func TestMigrateV6PreservesPendingIntentsAndSequence(t *testing.T) {
 	}
 	defer state.Close()
 	ctx := t.Context()
-	items, err := state.PendingSyncs(ctx, "first", 1, 10)
+	items, err := state.PendingSyncs(ctx, "first", 1, 10, false)
 	if err != nil || len(items) != 1 || items[0] != (SyncItem{ID: 2, MediaID: 10, Episode: 8, PeakEpisode: 8, Attempts: 3}) {
 		t.Fatalf("migrated intents = %#v, %v", items, err)
 	}
 	if err := state.EnqueueSync(ctx, "first", 10, 3); err != nil {
 		t.Fatal(err)
 	}
-	items, err = state.PendingSyncs(ctx, "first", 1, 10)
+	items, err = state.PendingSyncs(ctx, "first", 1, 10, false)
 	if err != nil || len(items) != 1 || items[0].ID <= 20 || items[0].Episode != 3 || items[0].PeakEpisode != 8 {
 		t.Fatalf("new intent after migration = %#v, %v", items, err)
 	}
@@ -583,7 +583,7 @@ func TestMigratePopulatedUnversionedDatabase(t *testing.T) {
 				if len(entries) != 1 || entries[0].Title != "Unversioned" || entries[0].Episode != 3 {
 					t.Fatalf("ResumeEntries() = %#v", entries)
 				}
-				items, err := state.PendingSyncs(t.Context(), "first", 1, 10)
+				items, err := state.PendingSyncs(t.Context(), "first", 1, 10, false)
 				if err != nil {
 					t.Fatal(err)
 				}

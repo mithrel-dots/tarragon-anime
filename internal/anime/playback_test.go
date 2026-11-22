@@ -331,7 +331,7 @@ func (s *memoryState) LockSync(ctx context.Context) (func(), error) {
 	}
 }
 
-func (s *memoryState) PendingSyncs(_ context.Context, credential string, _, _ int) ([]store.SyncItem, error) {
+func (s *memoryState) PendingSyncs(_ context.Context, credential string, _, _ int, _ bool) ([]store.SyncItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var items []store.SyncItem

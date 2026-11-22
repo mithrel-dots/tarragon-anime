@@ -303,7 +303,7 @@ func TestSyncKeepsOfflineIntentWithItsCredentialAcrossRestart(t *testing.T) {
 	if !slices.Equal(headers, []string{"Bearer first-token", "Bearer first-token", "Bearer first-token"}) || !slices.Equal(progress, []int{4}) {
 		t.Fatalf("credential changed between Viewer, read, and write: headers=%v progress=%v", headers, progress)
 	}
-	items, err := state.PendingSyncs(t.Context(), credential, 1, 10)
+	items, err := state.PendingSyncs(t.Context(), credential, 1, 10, true)
 	if err != nil || len(items) != 0 {
 		t.Fatalf("pending after successful retry = %v, %v", items, err)
 	}
@@ -347,18 +347,28 @@ func openSyncState(t *testing.T, path string) *store.Store {
 }
 
 func TestSyncOrdersSameViewerAcrossCredentialsAndRestart(t *testing.T) {
-	for _, verified := range []bool{false, true} {
-		name := "unverified first credential"
-		if verified {
-			name = "verified first credential"
-		}
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name              string
+		conflict          string
+		firstVerified     bool
+		secondEpisode     int
+		remoteAfterSecond int
+		want              []int
+		wantReads         int
+	}{
+		{name: "local drops unverified older intent", conflict: "local", secondEpisode: 7, want: []int{7}, wantReads: 1},
+		{name: "local drops verified older intent", conflict: "local", firstVerified: true, secondEpisode: 7, want: []int{7}, wantReads: 1},
+		{name: "highest pushes late verified peak", conflict: "highest", secondEpisode: 3, want: []int{3, 8}, wantReads: 2},
+		{name: "highest keeps remote lead over late verified peak", conflict: "highest", secondEpisode: 3, remoteAfterSecond: 10, want: []int{3}, wantReads: 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "anime.db")
 			firstState := openSyncState(t, path)
 			secondState := openSyncState(t, path)
 			config := DefaultConfig()
-			config.Sync.Conflict = "local"
+			config.Sync.Conflict = test.conflict
 			var progress []int
 			var reads int
 			remote := 0
@@ -373,7 +383,7 @@ func TestSyncOrdersSameViewerAcrossCredentialsAndRestart(t *testing.T) {
 			}
 			offline := errors.New("network unreachable")
 			first := &scriptedSync{fakeSync: &fakeSync{}, credential: "first", write: write}
-			if verified {
+			if test.firstVerified {
 				first.read = func(context.Context) (anilist.ListEntry, bool, error) {
 					return anilist.ListEntry{}, false, offline
 				}
@@ -382,17 +392,23 @@ func TestSyncOrdersSameViewerAcrossCredentialsAndRestart(t *testing.T) {
 			}
 			second := &scriptedSync{fakeSync: &fakeSync{}, credential: "second", read: read, write: write}
 			service := newSyncService(t, firstState, first, config)
-			if err := firstState.EnqueueSync(ctx, first.credential, 154587, 4); err != nil {
+			if err := firstState.EnqueueSync(ctx, first.credential, 154587, 8); err != nil {
 				t.Fatal(err)
 			}
 			service.FlushSync(ctx)
 			service.Close()
-			if err := secondState.EnqueueSync(ctx, second.credential, 154587, 7); err != nil {
+			if err := secondState.EnqueueSync(ctx, second.credential, 154587, test.secondEpisode); err != nil {
 				t.Fatal(err)
 			}
 			service = newSyncService(t, secondState, second, config)
 			service.FlushSync(ctx)
 			service.Close()
+			if !slices.Equal(progress, []int{test.secondEpisode}) {
+				t.Fatalf("second credential wrote %v; want only episode %d", progress, test.secondEpisode)
+			}
+			if test.remoteAfterSecond > 0 {
+				remote = test.remoteAfterSecond
+			}
 			for _, state := range []*store.Store{firstState, secondState} {
 				if err := state.Close(); err != nil {
 					t.Fatal(err)
@@ -405,15 +421,19 @@ func TestSyncOrdersSameViewerAcrossCredentialsAndRestart(t *testing.T) {
 			service = newSyncService(t, reopened, first, config)
 			defer service.Close()
 			service.FlushSync(ctx)
-			if !slices.Equal(progress, []int{7}) || reads != 1 {
-				t.Fatalf("older intent replayed after credential rotation: progress=%v reads=%d", progress, reads)
+			if !slices.Equal(progress, test.want) || reads != test.wantReads {
+				t.Fatalf("after rotation: progress=%v reads=%d; want %v and %d reads", progress, reads, test.want, test.wantReads)
 			}
-			if err := reopened.EnqueueSync(ctx, first.credential, 154587, 3); err != nil {
+			if err := reopened.EnqueueSync(ctx, first.credential, 154587, 2); err != nil {
 				t.Fatal(err)
 			}
 			service.FlushSync(ctx)
-			if !slices.Equal(progress, []int{7, 3}) {
-				t.Fatalf("latest local decrease lost: progress=%v", progress)
+			want := test.want
+			if test.conflict == "local" {
+				want = append(slices.Clone(want), 2)
+			}
+			if !slices.Equal(progress, want) {
+				t.Fatalf("after latest decrease: progress=%v; want %v", progress, want)
 			}
 		})
 	}

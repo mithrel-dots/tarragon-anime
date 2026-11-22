@@ -49,7 +49,7 @@ type stateStore interface {
 	ResumeEntries(context.Context, int) ([]store.ResumeEntry, error)
 	EnqueueSync(context.Context, string, int, int) error
 	LockSync(context.Context) (func(), error)
-	PendingSyncs(context.Context, string, int, int) ([]store.SyncItem, error)
+	PendingSyncs(context.Context, string, int, int, bool) ([]store.SyncItem, error)
 	CompleteSync(context.Context, int, store.SyncItem) error
 	RecordSyncFailure(context.Context, int64, string) error
 }
@@ -959,7 +959,7 @@ func (s *Service) FlushSync(ctx context.Context) {
 		s.logger.Printf("verify AniList viewer for progress sync: %v", err)
 		return
 	}
-	items, err := s.state.PendingSyncs(ctx, credential, viewer.ID, 32)
+	items, err := s.state.PendingSyncs(ctx, credential, viewer.ID, 32, s.config.Sync.Conflict == "highest")
 	if err != nil {
 		s.logger.Printf("read AniList sync queue: %v", err)
 		return
