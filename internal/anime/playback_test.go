@@ -599,7 +599,7 @@ func TestPlaybackStopAfterThresholdDoesNotAdvanceOrSyncEOF(t *testing.T) {
 			if saved := state.saved(154587, 1); saved.Position != pos || saved.Complete != (pos == 90) {
 				t.Fatalf("progress = %+v", saved)
 			}
-			if pending, _ := state.PendingSyncs(t.Context(), 10); len(pending) != 0 || session.loadCount() != 0 || session.isClosed() {
+			if pending := state.pendingCount(); pending != 0 || session.loadCount() != 0 || session.isClosed() {
 				t.Fatalf("queued = %v, loads = %d, closed = %t", pending, session.loadCount(), session.isClosed())
 			}
 		})

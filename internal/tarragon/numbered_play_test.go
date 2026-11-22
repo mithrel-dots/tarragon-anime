@@ -59,6 +59,7 @@ type numberedSession struct {
 }
 
 func (numberedSession) Events() <-chan mpv.Event { return nil }
+func (numberedSession) InitialEntryID() int64    { return 1 }
 func (numberedSession) Close()                   {}
 
 func TestPluginSelectResolvesUnlistedEpisodeWithExactMAL(t *testing.T) {
