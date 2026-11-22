@@ -127,6 +127,7 @@ type activePlayback struct {
 
 	startPosition  float64
 	position       float64
+	positionKnown  bool
 	duration       float64
 	hasProgress    bool
 	lastSaved      time.Time
@@ -632,6 +633,7 @@ func (s *Service) launch(run func()) bool {
 
 func (s *Service) controlPlayback(active *activePlayback) {
 	defer func() {
+		active.stop()
 		if active.entryID != 0 {
 			s.saveProgress(active, active.complete)
 		}
@@ -644,7 +646,6 @@ func (s *Service) controlPlayback(active *activePlayback) {
 	for {
 		select {
 		case <-active.ctx.Done():
-			active.stop()
 			return
 		case event, ok := <-active.session.Events():
 			if !ok {
@@ -666,39 +667,40 @@ func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 	}
 	replacing := len(active.pending) > 0
 	switch event.Type {
-	case mpv.EventPosition:
+	case mpv.EventPosition, mpv.EventDuration:
 		if !active.loaded {
 			return
 		}
-		active.position = event.Value
-		active.hasProgress = active.hasProgress || (event.Value >= 1 && math.Abs(event.Value-active.startPosition) >= 1)
-		if !replacing {
-			s.autoSkip(active)
+		if event.Type == mpv.EventPosition {
+			active.position = event.Value
+			active.positionKnown = true
+			active.hasProgress = active.hasProgress || (event.Value >= 1 && math.Abs(event.Value-active.startPosition) >= 1)
+			if !replacing {
+				s.autoSkip(active)
+			}
+		} else {
+			active.duration = event.Value
+			if !replacing && event.Value > 0 && !active.skipLoaded {
+				active.skipLoaded = true
+				active.skipTimes = s.fetchSkipTimes(active.ctx, active.malID, active.episodes[active.index], event.Value)
+			}
 		}
-		thresholdReached := active.hasProgress && active.duration > 0 &&
-			active.position/active.duration*100 >= s.config.Sync.ThresholdPercent
-		autoNextReached := active.duration > 0 &&
-			active.position/active.duration*100 >= s.config.AutoNextThresholdPercent
-		if !active.complete && thresholdReached {
-			s.saveProgress(active, true)
-		}
-		if !replacing && autoNextReached {
-			s.startNextPrefetch(active)
+		if active.positionKnown && active.duration > 0 {
+			percent := active.position / active.duration * 100
+			if active.hasProgress && percent >= s.config.Sync.ThresholdPercent {
+				if !active.complete {
+					s.saveProgress(active, true)
+				}
+				if s.config.Sync.Trigger == "threshold" {
+					s.queueSync(active)
+				}
+			}
+			if !replacing && percent >= s.config.AutoNextThresholdPercent {
+				s.startNextPrefetch(active)
+			}
 		}
 		if !active.complete && time.Since(active.lastSaved) >= 10*time.Second {
 			s.saveProgress(active, false)
-		}
-		if s.config.Sync.Trigger == "threshold" && thresholdReached {
-			s.queueSync(active)
-		}
-	case mpv.EventDuration:
-		if !active.loaded {
-			return
-		}
-		active.duration = event.Value
-		if !replacing && event.Value > 0 && !active.skipLoaded {
-			active.skipLoaded = true
-			active.skipTimes = s.fetchSkipTimes(active.ctx, active.malID, active.episodes[active.index], event.Value)
 		}
 	case mpv.EventFileLoaded:
 		active.loaded = true
@@ -706,9 +708,13 @@ func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 			s.queueSync(active)
 		}
 	case mpv.EventEndFile:
-		if event.Reason == "redirect" && event.InsertID > 0 {
-			active.entryID = event.InsertID
-			return
+		if event.Reason == "redirect" {
+			if event.InsertID > 0 && event.InsertCount == 1 {
+				active.entryID = event.InsertID
+				return
+			}
+			// shortcut: leave playlist children untracked until the whole group can be tracked.
+			s.logger.Printf("mpv redirect left untracked entry_id=%d children=%d", event.EntryID, event.InsertCount)
 		}
 		if event.Reason == "error" {
 			s.invalidateStreams(active.episodes[active.index])
@@ -731,10 +737,8 @@ func (s *Service) handlePlaybackEvent(active *activePlayback, event mpv.Event) {
 			}
 		}
 	case mpv.EventNext:
-		s.cancelNextPrefetch(active)
 		s.navigate(active, 1, true)
 	case mpv.EventPrevious:
-		s.cancelNextPrefetch(active)
 		s.navigate(active, -1, true)
 	case mpv.EventSkip:
 		if !replacing {
@@ -1078,6 +1082,7 @@ func (s *Service) navigate(active *activePlayback, delta int, saveCurrent bool) 
 		_ = active.session.ShowText(active.ctx, "Could not load episode "+fmt.Sprint(episode.Number))
 		return
 	}
+	s.cancelNextPrefetch(active)
 	s.logger.Printf("playback navigated media_id=%d episode=%d", episode.MediaID, episode.Number)
 	_ = active.session.ShowText(active.ctx, fmt.Sprintf("Episode %d", episode.Number))
 }
@@ -1113,6 +1118,7 @@ func (active *activePlayback) activateEpisode(pending pendingEpisode) {
 	active.index = pending.index
 	active.episodes[active.index] = pending.episode
 	active.startPosition, active.position = pending.start, pending.start
+	active.positionKnown = false
 	active.duration = 0
 	active.hasProgress = false
 	active.loaded = false

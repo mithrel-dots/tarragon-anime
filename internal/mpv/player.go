@@ -40,12 +40,13 @@ const (
 )
 
 type Event struct {
-	Type     EventType
-	EntryID  int64
-	InsertID int64
-	Reason   string
-	Error    string
-	Value    float64
+	Type        EventType
+	EntryID     int64
+	InsertID    int64
+	InsertCount int
+	Reason      string
+	Error       string
+	Value       float64
 }
 
 type Player struct {
@@ -202,16 +203,17 @@ type ipcResponse struct {
 }
 
 type ipcMessage struct {
-	Event     string          `json:"event"`
-	Error     string          `json:"error"`
-	FileError string          `json:"file_error"`
-	RequestID int             `json:"request_id"`
-	Data      json.RawMessage `json:"data"`
-	Name      string          `json:"name"`
-	Reason    string          `json:"reason"`
-	Args      []string        `json:"args"`
-	EntryID   int64           `json:"playlist_entry_id"`
-	InsertID  int64           `json:"playlist_insert_id"`
+	Event       string          `json:"event"`
+	Error       string          `json:"error"`
+	FileError   string          `json:"file_error"`
+	RequestID   int             `json:"request_id"`
+	Data        json.RawMessage `json:"data"`
+	Name        string          `json:"name"`
+	Reason      string          `json:"reason"`
+	Args        []string        `json:"args"`
+	EntryID     int64           `json:"playlist_entry_id"`
+	InsertID    int64           `json:"playlist_insert_id"`
+	InsertCount int             `json:"playlist_insert_num_entries"`
 }
 
 func newSession(conn net.Conn, cmd *exec.Cmd, socket string, logger *log.Logger) *Session {
@@ -412,7 +414,10 @@ func (s *Session) handleEvent(message ipcMessage) {
 			message.FileError = message.Error
 		}
 		s.logger.Printf("mpv event=end-file reason=%s error=%q", message.Reason, message.FileError)
-		s.emit(Event{Type: EventEndFile, EntryID: message.EntryID, InsertID: message.InsertID, Reason: message.Reason, Error: message.FileError})
+		s.emit(Event{
+			Type: EventEndFile, EntryID: message.EntryID, Reason: message.Reason, Error: message.FileError,
+			InsertID: message.InsertID, InsertCount: message.InsertCount,
+		})
 		if message.EntryID == s.readingEntryID {
 			s.readingEntryID, s.fileLoaded = 0, false
 		}
@@ -455,21 +460,19 @@ func (s *Session) emit(event Event) {
 	}
 	if isTelemetry(event) {
 		// Keep only the latest property values between reliable events.
-		coalesced := false
 		for index := len(s.eventQueue) - 1; index >= 0 && isTelemetry(s.eventQueue[index]); index-- {
-			if s.eventQueue[index].Type == event.Type {
-				s.eventQueue[index] = event
-				coalesced = true
+			if queued := s.eventQueue[index]; queued.Type == event.Type && queued.EntryID == event.EntryID {
+				// The new sample belongs after the other surviving samples.
+				copy(s.eventQueue[index:], s.eventQueue[index+1:])
+				s.eventQueue = s.eventQueue[:len(s.eventQueue)-1]
 				break
 			}
 		}
-		if !coalesced {
-			if len(s.eventQueue) >= eventQueueLimit {
-				s.eventMu.Unlock()
-				return
-			}
-			s.eventQueue = append(s.eventQueue, event)
+		if len(s.eventQueue) >= eventQueueLimit {
+			s.eventMu.Unlock()
+			return
 		}
+		s.eventQueue = append(s.eventQueue, event)
 	} else {
 		if len(s.eventQueue) >= eventQueueLimit && !s.dropTelemetryLocked() {
 			s.overflowed = true

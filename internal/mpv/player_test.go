@@ -325,6 +325,7 @@ func TestSessionMapsIPCEvents(t *testing.T) {
 		{name: "end file", message: map[string]any{"event": "end-file", "reason": "eof", "playlist_entry_id": 31}, want: Event{Type: EventEndFile, EntryID: 31, Reason: "eof"}},
 		{name: "start failing file", message: map[string]any{"event": "start-file", "playlist_entry_id": 32}, want: Event{Type: EventStartFile, EntryID: 32}},
 		{name: "end file error", message: map[string]any{"event": "end-file", "reason": "error", "file_error": "loading failed", "playlist_entry_id": 32}, want: Event{Type: EventEndFile, EntryID: 32, Reason: "error", Error: "loading failed"}},
+		{name: "playlist redirect", message: map[string]any{"event": "end-file", "reason": "redirect", "playlist_entry_id": 33, "playlist_insert_id": 34, "playlist_insert_num_entries": 2}, want: Event{Type: EventEndFile, EntryID: 33, Reason: "redirect", InsertID: 34, InsertCount: 2}},
 		{name: "shutdown", message: map[string]any{"event": "shutdown"}, want: Event{Type: EventShutdown}},
 	}
 	for _, test := range tests {
@@ -436,7 +437,7 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 				return
 			}
 		}
-		for index := 0; index < 2_000; index++ {
+		for index := 0; index <= 2_000; index++ {
 			name := "time-pos"
 			if index%2 == 1 {
 				name = "duration"
@@ -447,7 +448,7 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 			}
 		}
 		for _, message := range []map[string]any{
-			{"event": "end-file", "reason": "eof", "playlist_entry_id": 1},
+			{"event": "end-file", "reason": "stop", "playlist_entry_id": 1},
 			{"event": "shutdown"},
 			{"event": "client-message", "args": []string{"tarragon-next"}},
 			{"event": "client-message", "args": []string{"tarragon-previous"}},
@@ -492,11 +493,17 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 
 	want := []EventType{EventStartFile, EventFileLoaded, EventEndFile, EventShutdown, EventNext, EventPrevious, EventSkip}
 	var got []EventType
+	var telemetry []Event
 	deadline := time.After(time.Second)
 	for len(got) < len(want) {
 		select {
 		case event := <-session.Events():
-			if !isTelemetry(event) {
+			if isTelemetry(event) {
+				telemetry = append(telemetry, event)
+			} else {
+				if event.Type == EventEndFile && len(telemetry) != 2 {
+					t.Fatalf("end-file arrived before the surviving telemetry: %+v", telemetry)
+				}
 				got = append(got, event.Type)
 			}
 		case <-deadline:
@@ -508,17 +515,12 @@ func TestSessionPreservesControlEventsUnderTelemetryPressure(t *testing.T) {
 			t.Fatalf("control events = %v, want %v", got, want)
 		}
 	}
-
-	session.eventMu.Lock()
-	queuedTelemetry := 0
-	for _, event := range session.eventQueue {
-		if isTelemetry(event) {
-			queuedTelemetry++
-		}
+	wantTelemetry := []Event{
+		{Type: EventDuration, EntryID: 1, Value: 1999},
+		{Type: EventPosition, EntryID: 1, Value: 2000},
 	}
-	session.eventMu.Unlock()
-	if queuedTelemetry > 2 {
-		t.Fatalf("telemetry queue length = %d, want at most 2", queuedTelemetry)
+	if !slices.Equal(telemetry, wantTelemetry) {
+		t.Fatalf("telemetry = %+v, want %+v", telemetry, wantTelemetry)
 	}
 }
 

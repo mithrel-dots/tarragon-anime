@@ -587,33 +587,127 @@ func TestPlaybackWithoutUsefulProgressPreservesSavedRecord(t *testing.T) {
 	}
 }
 
-func TestPlaybackStopAfterThresholdDoesNotAdvanceOrSyncEOF(t *testing.T) {
-	for _, pos := range []float64{80, 90} {
-		t.Run(fmt.Sprint(pos), func(t *testing.T) {
+func TestPlaybackThresholdsOnEitherTelemetryOrder(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		position     float64
+		positionLast bool
+		trigger      string
+		wantSync     int
+	}{
+		{name: "prefetch only", position: 80, trigger: "threshold"},
+		{name: "duration last", position: 95, trigger: "threshold", wantSync: 1},
+		{name: "position last", position: 95, positionLast: true, trigger: "threshold", wantSync: 1},
+		{name: "stop is not EOF", position: 95, trigger: "eof"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			session, state := newFakeSession(), newMemoryState()
 			provider := &autoNextProvider{episodes: []int{1, 2}}
 			syncer := &fakeSync{fail: fmt.Errorf("offline")}
 			config := DefaultConfig()
 			config.AutoNextThresholdPercent = 80
 			config.Sync.ThresholdPercent = 90
-			config.Sync.Trigger = "eof"
+			config.Sync.Trigger = test.trigger
 			service := NewService(&cachingAniList{}, provider, &fakePlayer{session: session}, state, nil, syncer, config, nil)
 			defer service.Close()
 			startTestPlayback(t, service)
 
 			session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
-			session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
-			session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: pos}
+			position := mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: test.position}
+			duration := mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+			if test.positionLast {
+				session.events <- duration
+				session.events <- position
+			} else {
+				session.events <- position
+				session.events <- duration
+			}
 			waitFor(t, func() bool { return provider.callsFor(2) == 1 })
 			session.events <- mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "stop"}
 			close(session.events)
 			service.workers.Wait()
 
-			if saved := state.saved(154587, 1); saved.Position != pos || saved.Complete != (pos == 90) {
+			if saved := state.saved(154587, 1); saved.Position != test.position || saved.Duration != 100 || saved.Complete != (test.position >= 90) {
 				t.Fatalf("progress = %+v", saved)
 			}
-			if pending := state.pendingCount(); pending != 0 || session.loadCount() != 0 || session.isClosed() {
-				t.Fatalf("queued = %v, loads = %d, closed = %t", pending, session.loadCount(), session.isClosed())
+			if pending := state.pendingCount(); pending != test.wantSync || session.loadCount() != 0 {
+				t.Fatalf("queued = %v, loads = %d", pending, session.loadCount())
+			}
+		})
+	}
+}
+
+func TestPlaybackUnsuccessfulNavigationKeepsPreparedNext(t *testing.T) {
+	for _, failure := range []string{"no previous", "resolve", "load"} {
+		t.Run(failure, func(t *testing.T) {
+			session := newFakeSession()
+			provider := &autoNextProvider{episodes: []int{1, 2}}
+			service := NewService(&cachingAniList{}, provider, nil, nil, nil, nil, DefaultConfig(), nil)
+			defer service.Close()
+			episodes, err := service.Episodes(t.Context(), 154587)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := nextResult{episode: episodes[1], stream: mpv.Stream{URL: "https://video.test/prepared.m3u8"}}
+			active := &activePlayback{
+				ctx: t.Context(), session: session, entryID: 1, loaded: true, episodes: episodes,
+				nextTriggered: true, nextReady: &next,
+			}
+			navigation := mpv.EventNext
+			switch failure {
+			case "no previous":
+				navigation = mpv.EventPrevious
+			case "resolve":
+				provider.errors = map[int]error{2: fmt.Errorf("stream unavailable")}
+			case "load":
+				session.loadErr = fmt.Errorf("load failed")
+			}
+			service.handlePlaybackEvent(active, mpv.Event{Type: navigation})
+			if active.nextReady != &next || len(active.pending) != 0 {
+				t.Fatal("unsuccessful navigation changed the pending playback")
+			}
+			session.loadErr = nil
+			attempts := session.loadCount()
+			service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "eof"})
+			if session.loadCount() != attempts+1 || session.lastLoad().stream.URL != next.stream.URL {
+				t.Fatalf("real EOF did not load the prepared stream exactly once: %v", session.loads)
+			}
+		})
+	}
+}
+
+func TestPlaybackRedirectTracksOnlySingleChild(t *testing.T) {
+	for _, children := range []int{1, 2} {
+		t.Run(fmt.Sprint(children), func(t *testing.T) {
+			session, state := newFakeSession(), newMemoryState()
+			service := NewService(&cachingAniList{}, navigationProvider{}, nil, state, nil, &fakeSync{fail: fmt.Errorf("offline")}, DefaultConfig(), nil)
+			defer service.Close()
+			episodes, err := service.Episodes(t.Context(), 154587)
+			if err != nil {
+				t.Fatal(err)
+			}
+			active := &activePlayback{
+				ctx: t.Context(), session: session, entryID: 1, episodes: episodes, nextTriggered: true,
+				nextReady: &nextResult{episode: episodes[1], stream: mpv.Stream{URL: "https://video.test/next.m3u8"}},
+			}
+			service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventEndFile, EntryID: 1, Reason: "redirect", InsertID: 10, InsertCount: children})
+			for i := 0; i < children; i++ {
+				id := int64(10 + i)
+				service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventStartFile, EntryID: id})
+				service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventFileLoaded, EntryID: id})
+				service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventPosition, EntryID: id, Value: 40})
+				service.handlePlaybackEvent(active, mpv.Event{Type: mpv.EventEndFile, EntryID: id, Reason: "eof"})
+			}
+			want := 0
+			if children == 1 {
+				want = 1
+			}
+			progress := state.saved(154587, 1)
+			if progress.Complete != (children == 1) || progress.Position != float64(want*40) {
+				t.Fatalf("redirect progress = %+v", progress)
+			}
+			if pending := state.pendingCount(); pending != want || session.loadCount() != want {
+				t.Fatalf("queued = %v, loads = %d", pending, session.loadCount())
 			}
 		})
 	}
@@ -882,6 +976,34 @@ func TestCloseCancelsAndWaitsForPrefetch(t *testing.T) {
 	case <-closed:
 	case <-time.After(time.Second):
 		t.Fatal("Close did not return after auto-next prefetch exited")
+	}
+}
+
+func TestPlaybackEventStreamClosureCancelsPrefetch(t *testing.T) {
+	session, state := newFakeSession(), newMemoryState()
+	provider := &autoNextProvider{
+		episodes: []int{1, 2}, blockFirst: make(chan struct{}),
+		started: make(chan struct{}), canceled: make(chan struct{}),
+	}
+	service := NewService(&cachingAniList{}, provider, &fakePlayer{session: session}, state, nil, nil, DefaultConfig(), nil)
+	defer service.Close()
+	startTestPlayback(t, service)
+	session.events <- mpv.Event{Type: mpv.EventFileLoaded, EntryID: 1}
+	session.events <- mpv.Event{Type: mpv.EventDuration, EntryID: 1, Value: 100}
+	session.events <- mpv.Event{Type: mpv.EventPosition, EntryID: 1, Value: 85}
+	awaitRace(t, provider.started)
+
+	close(session.events)
+	awaitRace(t, session.closedCh)
+	awaitRace(t, provider.canceled)
+	done := make(chan struct{})
+	go func() {
+		service.workers.Wait()
+		close(done)
+	}()
+	awaitRace(t, done)
+	if progress := state.saved(154587, 1); progress.Position != 85 || progress.Duration != 100 || progress.Complete {
+		t.Fatalf("progress after IPC closure = %+v", progress)
 	}
 }
 
