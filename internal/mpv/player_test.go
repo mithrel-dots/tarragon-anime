@@ -43,7 +43,7 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 		URL: "https://video.test/master.m3u8",
 		Headers: map[string]string{
 			"Referer":         "https://mkissa.to/watch?ids=4,5",
-			"User-Agent":      "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+			"User-Agent":      "mpv-test",
 			"X-Playback-Test": "first, second",
 		},
 		Subtitle: "https://sub.test/en.ass",
@@ -96,16 +96,19 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"mpv-version", "define-section", "Shift+N", "Shift+P", "Shift+S", "loadfile",
-		`"start":"15.000"`, `"sub-file":"https://sub.test/en.ass"`, "master.m3u8",
-		`"start":"0.000"`, `"sub-file":"https://sub.test/next.ass"`, "next.m3u8", "show-text",
-		"Referer: https://mkissa.to/watch?ids=4,5", "X-Playback-Test: first, second",
+		`"options":{"force-media-title":"Frieren - Episode 4",` +
+			`"http-header-fields":"Referer: https://mkissa.to/watch?ids=4\\,5,User-Agent: mpv-test,X-Playback-Test: first\\, second",` +
+			`"start":"15.000","sub-file":"https://sub.test/en.ass"}`,
+		`"options":{"force-media-title":"Frieren - Episode 5","http-header-fields-clr":"",` +
+			`"start":"0.000","sub-file":"https://sub.test/next.ass"}`,
+		"master.m3u8", "next.m3u8", "show-text",
 	} {
 		if !strings.Contains(string(commands), expected) {
 			t.Errorf("mpv commands %q do not contain %q", commands, expected)
 		}
 	}
-	if !strings.Contains(string(commands), `"command":["set_property","http-header-fields",[]]`) {
-		t.Errorf("Load did not reset headers with a JSON array: %s", commands)
+	if strings.Contains(string(commands), `"command":["set_property","http-header-fields"`) {
+		t.Errorf("Load set session-wide headers: %s", commands)
 	}
 	firstLoad := strings.Index(string(commands), `"name":"loadfile"`)
 	if firstLoad < 0 {
@@ -137,15 +140,18 @@ func TestPlayerPreservesHTTPHeadersWithRealMPV(t *testing.T) {
 	defer server.Close()
 	headers := map[string]string{
 		"Referer":         server.URL + "/watch?ids=4,5",
-		"User-Agent":      "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"User-Agent":      "mpv-test",
 		"X-Playback-Test": "first, second",
+		"X-Secondary":     "first",
 	}
 	player := New([]string{
 		"--vo=null", "--ao=null", "--no-video", "--no-audio",
 		"--load-scripts=no", "--ytdl=no", "--network-timeout=2",
-		"--http-header-fields=X-Stale: stale",
 	}, nil)
 	player.configDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(player.configDir, "mpv.conf"), []byte("http-header-fields=X-Stale: stale\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	player.timeout = 3 * time.Second
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -155,7 +161,10 @@ func TestPlayerPreservesHTTPHeadersWithRealMPV(t *testing.T) {
 	}
 	defer session.Close()
 	id := session.InitialEntryID()
-	for i, fields := range []map[string]string{headers, {"X-Playback-Test": `alternate\path, second`}, nil} {
+	for i, fields := range []map[string]string{headers, {
+		"X-Playback-Test": `alternate\path\, second,\`,
+		"X-Secondary":     `last\`,
+	}, nil} {
 		if i > 0 {
 			id, err = session.Load(ctx, Stream{URL: server.URL + "/media", Headers: fields}, "Replacement", 0)
 			if err != nil {
@@ -193,6 +202,14 @@ func TestPlayerPreservesHTTPHeadersWithRealMPV(t *testing.T) {
 		}
 		if ended.Reason != "error" || ended.EntryID != id || ended.Error == "" {
 			t.Fatalf("failed load event = %+v, want entry %d", ended, id)
+		}
+		data, err := session.(*Session).command(ctx, "get_property", "http-header-fields")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var configured []string
+		if err := json.Unmarshal(data, &configured); err != nil || !slices.Equal(configured, []string{"X-Stale: stale"}) {
+			t.Fatalf("HTTP header option after entry ended = %s, want configured header (decode error: %v)", data, err)
 		}
 	}
 }

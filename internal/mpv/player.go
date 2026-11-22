@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -232,11 +233,12 @@ func (s *Session) InitialEntryID() int64 {
 }
 
 func (s *Session) Load(ctx context.Context, stream Stream, title string, start float64) (int64, error) {
-	// A native list keeps commas and backslashes in header values intact.
-	if _, err := s.command(ctx, "set_property", "http-header-fields", headerFields(stream.Headers)); err != nil {
-		return 0, err
-	}
 	options := map[string]string{"force-media-title": title, "start": fmt.Sprintf("%.3f", start)}
+	if len(stream.Headers) == 0 {
+		options["http-header-fields-clr"] = ""
+	} else {
+		options["http-header-fields"] = headerFields(stream.Headers)
+	}
 	if stream.Subtitle != "" {
 		options["sub-file"] = stream.Subtitle
 	}
@@ -615,17 +617,22 @@ func (s *Session) removePending(id int) {
 	s.mu.Unlock()
 }
 
-func headerFields(headers map[string]string) []string {
+func headerFields(headers map[string]string) string {
 	keys := make([]string, 0, len(headers))
 	for key := range headers {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	fields := make([]string, 0, len(keys))
-	for _, key := range keys {
-		fields = append(fields, key+": "+headers[key])
+	for i, key := range keys {
+		field := strings.ReplaceAll(key+": "+headers[key], ",", `\,`)
+		// mpv treats any backslash before a comma as an escape. HTTP allows trailing whitespace.
+		if i < len(keys)-1 && strings.HasSuffix(field, `\`) {
+			field += " "
+		}
+		fields = append(fields, field)
 	}
-	return fields
+	return strings.Join(fields, ",")
 }
 
 func socketPath() (string, error) {
