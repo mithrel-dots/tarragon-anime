@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -16,8 +17,8 @@ var attachFrames = proto.TargetSetAutoAttach{
 
 // Subscribe before navigating. Pause each isolated frame until its Network
 // domain and recursive auto-attach are enabled, so early requests aren't lost.
-func observeNetwork(root *rod.Page, events <-chan *rod.Message, col *collector, errs chan<- error) {
-	sessions := map[proto.TargetSessionID]bool{root.SessionID: true}
+func observeNetwork(ctx context.Context, client proto.Client, root proto.TargetSessionID, events <-chan *rod.Message, col *collector, errs chan<- error) {
+	sessions := map[proto.TargetSessionID]bool{root: true}
 	for msg := range events {
 		var detached proto.TargetDetachedFromTarget
 		if msg.Load(&detached) {
@@ -31,15 +32,12 @@ func observeNetwork(root *rod.Page, events <-chan *rod.Message, col *collector, 
 			var ev proto.TargetAttachedToTarget
 			msg.Load(&ev)
 			sessions[ev.SessionID] = true
-			// PageFromSession suffices for CDP commands, without a second
-			// attachment or a full Rod page.
-			child := root.Browser().Context(root.GetContext()).PageFromSession(ev.SessionID)
-			err := (proto.NetworkEnable{}).Call(child)
+			err := observerCall(ctx, client, ev.SessionID, proto.NetworkEnable{})
 			if err == nil {
-				err = attachFrames.Call(child)
+				err = observerCall(ctx, client, ev.SessionID, attachFrames)
 			}
 			if ev.WaitingForDebugger {
-				resumeErr := (proto.RuntimeRunIfWaitingForDebugger{}).Call(child)
+				resumeErr := observerCall(ctx, client, ev.SessionID, proto.RuntimeRunIfWaitingForDebugger{})
 				if err == nil {
 					err = resumeErr
 				}
@@ -79,11 +77,18 @@ func observeNetwork(root *rod.Page, events <-chan *rod.Message, col *collector, 
 			ev.RequestID = sessionRequest(msg.SessionID, ev.RequestID)
 			col.data(&ev)
 		case "Page.loadEventFired":
-			if msg.SessionID == root.SessionID {
+			if msg.SessionID == root {
 				col.loaded()
 			}
 		}
 	}
+}
+
+// Rod caches every command sent through Browser.Call, even after a session
+// detaches. Observer commands need no Rod state.
+func observerCall(ctx context.Context, client proto.Client, session proto.TargetSessionID, req proto.Request) error {
+	_, err := client.Call(ctx, string(session), req.ProtoReq(), req)
+	return err
 }
 
 // CDP request IDs are only meaningful within a session.

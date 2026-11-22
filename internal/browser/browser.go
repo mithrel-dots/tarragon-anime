@@ -83,6 +83,7 @@ import (
 	"tarragon-anime/internal/streamlog"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/cdp"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
 )
@@ -676,6 +677,7 @@ func DefaultProfileDir() (string, error) {
 type chromeEngine struct {
 	launcher *launcher.Launcher
 	browser  *rod.Browser
+	cdp      proto.Client
 	cancel   context.CancelFunc
 	logger   *log.Logger
 	// Channels remain shared when the engine is copied for per-capture logging.
@@ -745,8 +747,12 @@ func newChromeEngine(ctx context.Context, opts Options) (engine, error) {
 	lifetime, cancel := context.WithCancel(context.Background())
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
-	b := rod.New().Context(lifetime).ControlURL(controlURL).NoDefaultDevice()
-	if err := b.Connect(); err != nil {
+	client, err := cdp.StartWithURL(lifetime, controlURL, nil)
+	b := rod.New().Context(lifetime).NoDefaultDevice()
+	if err == nil {
+		err = b.Client(client).Connect()
+	}
+	if err != nil {
 		cancel()
 		l.Kill()
 		return nil, fmt.Errorf("connect to Chromium: %w", err)
@@ -757,7 +763,7 @@ func newChromeEngine(ctx context.Context, opts Options) (engine, error) {
 		return nil, ctx.Err()
 	}
 	opts.Logger.Printf("browser started bin=%s profile=%s headless=%t", bin, profile, opts.Headless)
-	return &chromeEngine{launcher: l, browser: b, cancel: cancel, logger: opts.Logger, interactions: make(chan struct{}, 1)}, nil
+	return &chromeEngine{launcher: l, browser: b, cdp: client, cancel: cancel, logger: opts.Logger, interactions: make(chan struct{}, 1)}, nil
 }
 
 // Wait for clean exit before releasing profile ownership so Chromium can flush
@@ -814,12 +820,12 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 		return nil, engineFailure{fmt.Errorf("attach browser page: %w", err)}
 	}
 
-	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+	if err := observerCall(ctx, e.cdp, page.SessionID, proto.NetworkEnable{}); err != nil {
 		return nil, engineFailure{fmt.Errorf("observe browser network: %w", err)}
 	}
 	// The load event is what makes "the player never asked for media"
 	// distinguishable from "the page is still loading".
-	if err := (proto.PageEnable{}).Call(page); err != nil {
+	if err := observerCall(ctx, e.cdp, page.SessionID, proto.PageEnable{}); err != nil {
 		return nil, engineFailure{fmt.Errorf("observe browser page: %w", err)}
 	}
 
@@ -828,8 +834,8 @@ func (e *chromeEngine) capture(ctx context.Context, req Request) (found []Candid
 	observeCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	observeErr := make(chan error, 1)
-	go observeNetwork(page.Context(observeCtx), e.browser.Context(observeCtx).Event(), col, observeErr)
-	if err := attachFrames.Call(page); err != nil {
+	go observeNetwork(observeCtx, e.cdp, page.SessionID, e.browser.Context(observeCtx).Event(), col, observeErr)
+	if err := observerCall(ctx, e.cdp, page.SessionID, attachFrames); err != nil {
 		return nil, engineFailure{fmt.Errorf("observe isolated frames: %w", err)}
 	}
 

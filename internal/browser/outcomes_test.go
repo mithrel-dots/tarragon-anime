@@ -113,7 +113,7 @@ func TestSourceTerminalOutcomes(t *testing.T) {
 			if err := b.Connect(); err != nil {
 				t.Fatal(err)
 			}
-			eng := &chromeEngine{browser: b}
+			eng := &chromeEngine{browser: b, cdp: client}
 			_, _ = eng.capture(traceCapture(t.Context(), &logs), testRequest())
 			assertSourceOutcomes(t, logs.String(), map[string]string{"default": test.status})
 			if !strings.Contains(logs.String(), "status="+test.status+" reason="+test.reason+" ") {
@@ -144,7 +144,7 @@ func TestSourceCancellationLogsBeforeLateWorkerReturns(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(traceCapture(t.Context(), &logs))
 	defer cancel(nil)
 	done := make(chan error, 1)
-	go func() { _, err := (&chromeEngine{browser: b}).capture(ctx, testRequest()); done <- err }()
+	go func() { _, err := (&chromeEngine{browser: b, cdp: client}).capture(ctx, testRequest()); done <- err }()
 	<-started
 	cancel(streamlog.ErrWinnerSelected)
 	deadline := time.Now().Add(time.Second)

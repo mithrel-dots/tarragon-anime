@@ -517,7 +517,7 @@ func TestChromeCaptureHonorsContextErrorsWithPartialMatches(t *testing.T) {
 				}
 				return true
 			}
-			found, err := (&chromeEngine{browser: b}).capture(ctx, req)
+			found, err := (&chromeEngine{browser: b, cdp: client}).capture(ctx, req)
 			if !ready.Load() {
 				t.Fatal("capture ended before a partial match was accepted")
 			}

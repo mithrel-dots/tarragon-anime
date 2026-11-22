@@ -220,7 +220,7 @@ func TestCaptureClosesTargetAfterCancellation(t *testing.T) {
 			if err := b.Connect(); err != nil {
 				t.Fatal(err)
 			}
-			eng := &chromeEngine{browser: b}
+			eng := &chromeEngine{browser: b, cdp: client}
 			if _, err := eng.capture(ctx, testRequest()); !errors.Is(err, context.Canceled) {
 				t.Fatalf("capture() = %v, want cancellation", err)
 			}
