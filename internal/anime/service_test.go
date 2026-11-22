@@ -221,6 +221,33 @@ func TestOfflineAniListUsesCachedMedia(t *testing.T) {
 	}
 }
 
+func TestResumeMediaRejectsUnlistedSavedEpisode(t *testing.T) {
+	const mediaID, episode = 154587, 2
+	for _, complete := range []bool{false, true} {
+		name := "in progress"
+		if complete {
+			name = "completed"
+		}
+		t.Run(name, func(t *testing.T) {
+			state := newMemoryState()
+			if err := state.SaveProgress(t.Context(), store.Progress{
+				MediaID: mediaID, Episode: episode, Position: 90, Complete: complete,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			metadata := &cachingAniList{media: &anilist.Media{ID: mediaID, IDMal: 52991, Title: "Frieren", AiredEpisodes: 1}}
+			player := &fakePlayer{session: newFakeSession()}
+			service := NewService(metadata, &episodeValueProvider{}, player, state, nil, nil, DefaultConfig(), nil)
+			t.Cleanup(service.Close)
+
+			err := service.ResumeMedia(t.Context(), mediaID)
+			if err == nil || !strings.Contains(err.Error(), "saved episode 2 is not listed") || player.plays != 0 {
+				t.Fatalf("ResumeMedia() = %v; playback calls = %d", err, player.plays)
+			}
+		})
+	}
+}
+
 type episodeValueProvider struct {
 	value string
 }

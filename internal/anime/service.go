@@ -420,27 +420,28 @@ func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
 	if err != nil {
 		return err
 	}
-	if len(episodes) == 0 {
-		return fmt.Errorf("no episodes are available for AniList %d", mediaID)
-	}
-	target := episodes[0]
+	index := 0
 	if s.state != nil {
 		progress, found, err := s.state.MediaProgress(ctx, mediaID)
 		if err != nil {
 			s.logger.Printf("load media progress media_id=%d: %v", mediaID, err)
 		} else if found {
-			number := progress.Episode
-			if progress.Complete {
-				number++
+			index = episodeIndex(episodes, progress.Episode)
+			if index < 0 {
+				return fmt.Errorf("saved episode %d is not listed for AniList %d; use play %d %d to request it explicitly",
+					progress.Episode, mediaID, mediaID, progress.Episode)
 			}
-			if index := episodeIndex(episodes, number); index >= 0 {
-				target = episodes[index]
-			} else if index := episodeIndex(episodes, progress.Episode); index >= 0 {
-				target = episodes[index]
+			if progress.Complete {
+				if next := episodeIndex(episodes, progress.Episode+1); next >= 0 {
+					index = next
+				}
 			}
 		}
 	}
-	return s.PlayEpisode(ctx, target)
+	if len(episodes) == 0 {
+		return fmt.Errorf("no episodes are available for AniList %d", mediaID)
+	}
+	return s.PlayEpisode(ctx, episodes[index])
 }
 
 func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) {
