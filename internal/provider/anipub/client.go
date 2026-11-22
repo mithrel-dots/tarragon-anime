@@ -346,16 +346,16 @@ func (c *Client) LookupMALEpisode(ctx context.Context, malID, number int, transl
 	if malID <= 0 || number <= 0 || (translation != "sub" && translation != "dub") {
 		return Episode{}, errors.New("AniPub MAL lookup requires positive IDs and a supported translation")
 	}
-	episode := Episode{ShowID: strconv.Itoa(malID), Number: number, Value: strconv.Itoa(number)}
-	embed, _, err := c.playerEmbed(ctx, episode, translation)
-	if err != nil {
+	episode := Episode{ShowID: strconv.Itoa(malID), Number: number, Value: malEpisodeValue(number, translation)}
+	if _, _, err := c.playerEmbed(ctx, episode, translation); err != nil {
 		return Episode{}, err
 	}
-	u, err := url.Parse(embed)
-	if err != nil || u.Path != fmt.Sprintf("/stream/mal/%d/%d/%s", malID, number, translation) {
-		return Episode{}, errors.New("AniPub player does not confirm the requested MAL episode")
-	}
 	return episode, nil
+}
+
+// The value survives the service handoff and separates MAL and catalogue cache keys.
+func malEpisodeValue(number int, translation string) string {
+	return "mal:" + translation + ":" + strconv.Itoa(number)
 }
 
 // parsePlayLink reads the play route's show id and episode number. The stored
@@ -422,6 +422,13 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 	if translation != "sub" && translation != "dub" {
 		return nil, fmt.Errorf("unsupported AniPub translation %q", translation)
 	}
+	exactMAL := strings.HasPrefix(episode.Value, "mal:")
+	if exactMAL {
+		malID, err := strconv.Atoi(episode.ShowID)
+		if err != nil || malID <= 0 || strconv.Itoa(malID) != episode.ShowID || episode.Value != malEpisodeValue(episode.Number, translation) {
+			return nil, errMALIdentity
+		}
+	}
 	c.proxyMu.Lock()
 	closed := c.closed
 	c.proxyMu.Unlock()
@@ -443,7 +450,7 @@ func (c *Client) Streams(ctx context.Context, episode Episode, translation, qual
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil && c.browser != nil {
+	if err != nil && c.browser != nil && !exactMAL {
 		nativeErr := err
 		streams, err = c.browserStreams(ctx, episode, translation, quality)
 		if err == nil {
