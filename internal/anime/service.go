@@ -105,6 +105,10 @@ type Service struct {
 	accountCredential string
 	accountName       string
 
+	changeMu       sync.Mutex
+	changeWatchers map[chan struct{}]struct{}
+	stopAuthWatch  func()
+
 	rootCtx       context.Context
 	rootCancel    context.CancelFunc
 	lifecycleMu   sync.Mutex
@@ -192,8 +196,22 @@ func cloneProviders(values map[string]providerClient) map[string]providerClient 
 
 // WithAuth enables the AniList sign-in commands.
 func (s *Service) WithAuth(tokens tokenStore, opener browser) *Service {
+	if s.stopAuthWatch != nil {
+		s.stopAuthWatch()
+		s.stopAuthWatch = nil
+	}
 	s.tokens = tokens
 	s.browser = opener
+	if watcher, ok := tokens.(interface {
+		WatchTokenChanges(func()) (func(), error)
+	}); ok {
+		stop, err := watcher.WatchTokenChanges(s.notifyChange)
+		if err != nil {
+			s.logger.Print("could not watch AniList sign-in changes")
+		} else {
+			s.stopAuthWatch = stop
+		}
+	}
 	return s
 }
 
@@ -268,6 +286,9 @@ func (s *Service) Logout(context.Context) error {
 	s.accountMu.Lock()
 	s.accountCredential, s.accountName = "", ""
 	s.accountMu.Unlock()
+	if s.stopAuthWatch == nil {
+		s.notifyChange()
+	}
 	s.logger.Printf("AniList signed out")
 	return nil
 }
@@ -427,6 +448,7 @@ func (s *Service) ContinueWatching(ctx context.Context, limit int) ([]Resume, er
 
 // ResumeMedia continues an anime from the last watched episode.
 func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
+	reportActionProgress(ctx, "Finding episode…")
 	episodes, err := s.Episodes(ctx, mediaID)
 	if err != nil {
 		return err
@@ -452,7 +474,7 @@ func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
 	if len(episodes) == 0 {
 		return fmt.Errorf("no episodes are available for AniList %d", mediaID)
 	}
-	return s.PlayEpisode(ctx, episodes[index])
+	return s.playEpisode(ctx, episodes, index, nil)
 }
 
 func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) {
@@ -527,6 +549,7 @@ func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int) error {
 	if mediaID <= 0 || episodeNumber <= 0 {
 		return fmt.Errorf("invalid episode %s", episode.ResultID())
 	}
+	reportActionProgress(ctx, "Finding episode…")
 	episodes, media, err := s.refreshEpisodes(ctx, mediaID)
 	if err != nil {
 		return err
@@ -545,6 +568,7 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 	if episode.MediaID <= 0 || episode.Number <= 0 {
 		return fmt.Errorf("invalid episode %s", episode.ResultID())
 	}
+	reportActionProgress(ctx, "Finding episode…")
 	episodes, err := s.availableEpisodes(ctx, episode.MediaID)
 	if err != nil {
 		return err
@@ -557,12 +581,14 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 }
 
 func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int, exactMAL *anilist.Media) error {
+	reportActionProgress(ctx, "Resolving stream…")
 	stream, episode, err := s.resolveEpisodeStream(ctx, episodes[index], exactMAL)
 	if err != nil {
 		return err
 	}
 	malID := s.mediaMALID(ctx, episode)
 	start := s.resumePosition(ctx, episode)
+	reportActionProgress(ctx, "Starting mpv…")
 	s.logger.Printf("stream served provider=%s media_id=%d episode=%d", episode.Provider, episode.MediaID, episode.Number)
 	session, err := s.player.Play(ctx, stream, episode.Title, start)
 	if err != nil {
@@ -606,6 +632,9 @@ func (s *Service) Close() {
 		s.rootCancel()
 		s.lifecycleMu.Unlock()
 
+		if s.stopAuthWatch != nil {
+			s.stopAuthWatch()
+		}
 		s.playbackMu.Lock()
 		active := s.active
 		s.active = nil
@@ -614,6 +643,12 @@ func (s *Service) Close() {
 			active.stop()
 		}
 		s.workers.Wait()
+		s.changeMu.Lock()
+		for changes := range s.changeWatchers {
+			close(changes)
+		}
+		clear(s.changeWatchers)
+		s.changeMu.Unlock()
 	})
 }
 
@@ -910,6 +945,7 @@ func (s *Service) PullSync(ctx context.Context) {
 			s.logger.Printf("import AniList history media_id=%d episode=%d: %v", item.Media.ID, item.Progress, err)
 			continue
 		}
+		s.notifyChange()
 		s.logger.Printf("AniList history imported media_id=%d episode=%d", item.Media.ID, item.Progress)
 	}
 }
@@ -1642,6 +1678,7 @@ func (s *Service) saveProgress(active *activePlayback, complete bool) {
 		return
 	}
 	active.lastSaved = time.Now()
+	s.notifyChange()
 }
 
 func episodeIndex(episodes []Episode, number int) int {

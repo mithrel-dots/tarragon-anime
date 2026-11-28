@@ -137,7 +137,12 @@ func TestPullSyncImportsAniListHistory(t *testing.T) {
 		{Media: anilist.Media{ID: 154587, Title: "Frieren", Episodes: 28}, Status: "CURRENT", Progress: 4},
 		{Media: anilist.Media{ID: 1, Title: "Planning"}, Status: "PLANNING", Progress: 0},
 	}}
-	newSyncService(t, state, syncer, DefaultConfig()).PullSync(t.Context())
+	service := newSyncService(t, state, syncer, DefaultConfig())
+	defer service.Close()
+	changes, stop := service.WatchChanges()
+	defer stop()
+	service.PullSync(t.Context())
+	awaitChange(t, changes)
 
 	progress := state.saved(154587, 4)
 	if !progress.Complete {
