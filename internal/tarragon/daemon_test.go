@@ -826,3 +826,12 @@ func startShutdownDaemon(t *testing.T, handler Handler) (*daemonTestClient, <-ch
 	}
 	return client, done
 }
+func TestInformationalAccountRowAllowsOnlyUnnamedSelection(t *testing.T) {
+	payload := Payload{Results: []Result{{ID: "auth:status"}}}
+	for _, action := range []string{"", "logout"} {
+		_, offered := selectableAction(payload, Message{ResultID: "auth:status", Action: action})
+		if offered != (action == "") {
+			t.Errorf("action %q offered = %t", action, offered)
+		}
+	}
+}

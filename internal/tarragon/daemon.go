@@ -400,12 +400,12 @@ func (r *daemonRun) invalidate(open bool) {
 
 func (r *daemonRun) selectResult(message Message) {
 	reply := selectResponse{Type: "select_response", ActionID: message.ActionID}
-	action := ""
+	action, offered := "", false
 	if query := r.queries[message.QueryID]; query != nil && (message.Plugin == "" || message.Plugin == r.name) {
-		action = selectableAction(query.results, message)
+		action, offered = selectableAction(query.results, message)
 	}
 	switch {
-	case action == "":
+	case !offered:
 		reply.Message = "Selection is stale or unavailable; search again"
 	case r.actionCount >= maxConcurrentActions:
 		reply.Message = "Too many anime actions in progress; try again"
@@ -419,19 +419,22 @@ func (r *daemonRun) selectResult(message Message) {
 	r.emit(reply)
 }
 
-func selectableAction(payload Payload, message Message) string {
+func selectableAction(payload Payload, message Message) (string, bool) {
 	for _, result := range payload.Results {
 		if result.ID != message.ResultID || message.ResultID == "" {
 			continue
 		}
+		if len(result.Actions) == 0 && message.Action == "" {
+			return "", true
+		}
 		for index, action := range result.Actions {
 			if (message.Action == action.Name || message.Action == "" && index == 0) &&
 				(action.Type == "" || action.Type == "keep_open") {
-				return action.Name
+				return action.Name, true
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 func (r *daemonRun) runAction(message Message, reply selectResponse) {
