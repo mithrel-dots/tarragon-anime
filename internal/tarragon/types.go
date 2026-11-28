@@ -11,23 +11,37 @@ type Message struct {
 }
 
 type Action struct {
-	Name  string `json:"name"`
-	Type  string `json:"type,omitempty"`
-	Query string `json:"query,omitempty"`
+	Name        string       `json:"name"`
+	Type        string       `json:"type,omitempty"`
+	Query       string       `json:"query,omitempty"`
+	Destination *Destination `json:"destination,omitempty"`
+	Title       string       `json:"title,omitempty"`
+}
+
+type Destination struct {
+	Plugin string `json:"plugin"`
+	Text   string `json:"text"`
+}
+
+type ResultRef struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
 }
 
 type Result struct {
-	ID          string   `json:"id"`
-	Label       string   `json:"label"`
-	Description string   `json:"description,omitempty"`
-	Score       float64  `json:"score,omitempty"`
-	Icon        string   `json:"icon,omitempty"`
-	Category    string   `json:"category,omitempty"`
-	PreviewPath string   `json:"preview_path,omitempty"`
-	Actions     []Action `json:"actions,omitempty"`
+	ID          string     `json:"id"`
+	Label       string     `json:"label"`
+	Description string     `json:"description,omitempty"`
+	Score       float64    `json:"score,omitempty"`
+	Icon        string     `json:"icon,omitempty"`
+	Category    string     `json:"category,omitempty"`
+	PreviewPath string     `json:"preview_path,omitempty"`
+	Ref         *ResultRef `json:"ref,omitempty"`
+	Actions     []Action   `json:"actions,omitempty"`
 }
 
 type Payload struct {
+	Ordered bool     `json:"ordered,omitempty"`
 	Results []Result `json:"results"`
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 
@@ -39,47 +40,59 @@ type requestSelections struct {
 	results map[string]selection
 }
 
+const maxSelectionQueries = 128
+
 type Plugin struct {
-	service     animeService
-	logger      *log.Logger
-	pluginID    string
-	queryPrefix string
+	service  animeService
+	logger   *log.Logger
+	pluginID string
 
 	mu      sync.Mutex
-	current *requestSelections
+	queries []*requestSelections
 }
 
-func NewPlugin(service animeService, pluginID, prefix, prefixSymbol string, logger *log.Logger) *Plugin {
+func NewPlugin(service animeService, pluginID, _, _ string, logger *log.Logger) *Plugin {
 	if pluginID == "" {
 		pluginID = "anime"
 	}
-	if prefix == "" {
-		prefix = pluginID
-	}
-	if prefixSymbol == "" {
-		prefixSymbol = "@"
-	}
-	if !strings.HasPrefix(prefix, prefixSymbol) {
-		prefix = prefixSymbol + prefix
-	}
-	return &Plugin{
-		service: service, logger: logger, pluginID: pluginID, queryPrefix: prefix,
-	}
+	return &Plugin{service: service, logger: logger, pluginID: pluginID}
+}
+
+// Forget invalidates selections for an ended query.
+func (p *Plugin) Forget(queryID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.forgetLocked(queryID)
+}
+
+func (p *Plugin) forgetLocked(queryID string) {
+	p.queries = slices.DeleteFunc(p.queries, func(query *requestSelections) bool {
+		return query.queryID == queryID
+	})
 }
 
 func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 	request := &requestSelections{queryID: queryID}
 	p.mu.Lock()
 	if ctx.Err() == nil && queryID != "" {
-		p.current = request
+		p.forgetLocked(queryID)
+		if len(p.queries) == maxSelectionQueries {
+			p.queries = slices.Delete(p.queries, 0, 1)
+		}
+		p.queries = append(p.queries, request)
 	}
 	p.mu.Unlock()
 	selections := make(map[string]selection)
 	defer func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.current == request && ctx.Err() == nil {
-			request.results = selections
+		// The same query ID may already belong to a newer request.
+		if slices.Contains(p.queries, request) {
+			if ctx.Err() != nil {
+				p.forgetLocked(queryID)
+			} else {
+				request.results = selections
+			}
 		}
 	}()
 
@@ -108,7 +121,7 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 				ID: resultID, Label: item.Title,
 				Description: description, Score: resultScore(index), Icon: "video-x-generic",
 				Category: "anime", PreviewPath: item.CoverURL,
-				Actions: p.mediaActions(item.ID),
+				Ref: aniListRef(item.ID), Actions: p.mediaActions(item.ID),
 			})
 		}
 		return Payload{Results: results}
@@ -126,7 +139,7 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 				Category: "anime", Actions: []Action{{Name: "play"}},
 			})
 		}
-		return Payload{Results: results}
+		return Payload{Ordered: true, Results: results}
 	case anime.CommandList:
 		if !p.service.SignedIn() {
 			return errorPayload(fmt.Errorf("sign in to AniList before viewing lists"))
@@ -143,7 +156,7 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 			results = append(results, Result{
 				ID: resultID, Label: item.Media.Title, Description: description,
 				Score: resultScore(index), Icon: "video-x-generic", Category: "anime",
-				PreviewPath: item.Media.CoverURL, Actions: p.mediaActions(item.Media.ID),
+				PreviewPath: item.Media.CoverURL, Ref: aniListRef(item.Media.ID), Actions: p.mediaActions(item.Media.ID),
 			})
 		}
 		return Payload{Results: results}
@@ -200,8 +213,11 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 	}
 	p.mu.Lock()
 	var results map[string]selection
-	if p.current != nil && p.current.queryID == message.QueryID {
-		results = p.current.results
+	for _, query := range p.queries {
+		if query.queryID == message.QueryID {
+			results = query.results
+			break
+		}
 	}
 	target, ok := results[message.ResultID]
 	p.mu.Unlock()
@@ -264,8 +280,7 @@ func (p *Plugin) continueWatching(ctx context.Context, selections map[string]sel
 		results = append(results, Result{
 			ID: resultID, Label: entry.Title, Description: description,
 			Score: resultScore(index), Icon: "media-playback-start", Category: "anime",
-			PreviewPath: entry.PreviewPath,
-			Actions:     p.mediaActions(entry.MediaID),
+			PreviewPath: entry.PreviewPath, Ref: aniListRef(entry.MediaID), Actions: p.mediaActions(entry.MediaID),
 		})
 	}
 	// Surfacing account state here keeps progress synchronization discoverable
@@ -277,7 +292,10 @@ func (p *Plugin) continueWatching(ctx context.Context, selections map[string]sel
 func (p *Plugin) mediaActions(mediaID int) []Action {
 	actions := []Action{
 		{Name: "resume"},
-		{Name: "Episodes", Type: "query_replace", Query: fmt.Sprintf("%s episodes %d", p.queryPrefix, mediaID)},
+		{
+			Name: "Episodes", Type: "open", Title: "Episodes",
+			Destination: &Destination{Plugin: p.pluginID, Text: fmt.Sprintf("episodes %d", mediaID)},
+		},
 	}
 	if p.service.SignedIn() {
 		actions = append(actions,
@@ -288,6 +306,10 @@ func (p *Plugin) mediaActions(mediaID int) []Action {
 	}
 	actions = append(actions, Action{Name: "open"})
 	return actions
+}
+
+func aniListRef(mediaID int) *ResultRef {
+	return &ResultRef{Type: "url", Value: fmt.Sprintf("https://anilist.co/anime/%d", mediaID)}
 }
 
 func listDescription(status string, progress, total int) string {
