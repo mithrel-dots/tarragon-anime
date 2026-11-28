@@ -194,7 +194,7 @@ func cloneProviders(values map[string]providerClient) map[string]providerClient 
 	return result
 }
 
-// WithAuth enables the AniList sign-in commands.
+// WithAuth configures sign-in before the service starts handling requests.
 func (s *Service) WithAuth(tokens tokenStore, opener browser) *Service {
 	if s.stopAuthWatch != nil {
 		s.stopAuthWatch()

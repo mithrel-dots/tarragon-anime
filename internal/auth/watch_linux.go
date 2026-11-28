@@ -22,6 +22,7 @@ func (s *Store) WatchTokenChanges(changed func()) (stop func(), err error) {
 	file := os.NewFile(uintptr(fd), "AniList token watcher")
 	// The store atomically renames a complete token file into place.
 	const changes = syscall.IN_MOVED_TO | syscall.IN_DELETE
+	// shortcut: replacing the config directory needs a restart; watch its parent if hot replacement is supported.
 	if _, err := syscall.InotifyAddWatch(fd, dir, changes); err != nil {
 		_ = file.Close()
 		return nil, err
