@@ -366,7 +366,7 @@ func (h *queuedSelectionHandler) Select(ctx context.Context, message Message) (b
 func TestDaemonRejectsStalePlaybackWhileReplacementIsQueued(t *testing.T) {
 	logger := log.New(io.Discard, "", 0)
 	handler := &queuedSelectionHandler{
-		Plugin:   NewPlugin(&fakeAnimeService{}, "anime", "", "", logger),
+		Plugin:   NewPlugin(&fakeAnimeService{}, "anime", logger),
 		blocked:  make(chan struct{}, maxConcurrentRequests),
 		release:  make(chan struct{}),
 		selected: make(chan Message, 16),

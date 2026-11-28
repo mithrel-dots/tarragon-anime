@@ -51,7 +51,7 @@ type Plugin struct {
 	queries []*requestSelections
 }
 
-func NewPlugin(service animeService, pluginID, _, _ string, logger *log.Logger) *Plugin {
+func NewPlugin(service animeService, pluginID string, logger *log.Logger) *Plugin {
 	if pluginID == "" {
 		pluginID = "anime"
 	}
@@ -62,11 +62,13 @@ func NewPlugin(service animeService, pluginID, _, _ string, logger *log.Logger) 
 func (p *Plugin) Forget(queryID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.forgetLocked(queryID)
+	if index := p.queryIndex(queryID); index >= 0 {
+		p.queries = slices.Delete(p.queries, index, index+1)
+	}
 }
 
-func (p *Plugin) forgetLocked(queryID string) {
-	p.queries = slices.DeleteFunc(p.queries, func(query *requestSelections) bool {
+func (p *Plugin) queryIndex(queryID string) int {
+	return slices.IndexFunc(p.queries, func(query *requestSelections) bool {
 		return query.queryID == queryID
 	})
 }
@@ -75,8 +77,11 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 	request := &requestSelections{queryID: queryID}
 	p.mu.Lock()
 	if ctx.Err() == nil && queryID != "" {
-		p.forgetLocked(queryID)
-		if len(p.queries) == maxSelectionQueries {
+		if index := p.queryIndex(queryID); index >= 0 {
+			// Keep the visible rows selectable while this request rebuilds them.
+			request.results = p.queries[index].results
+			p.queries = slices.Delete(p.queries, index, index+1)
+		} else if len(p.queries) == maxSelectionQueries {
 			p.queries = slices.Delete(p.queries, 0, 1)
 		}
 		p.queries = append(p.queries, request)
@@ -87,11 +92,11 @@ func (p *Plugin) Request(ctx context.Context, queryID, text string) Payload {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		// The same query ID may already belong to a newer request.
-		if slices.Contains(p.queries, request) {
-			if ctx.Err() != nil {
-				p.forgetLocked(queryID)
-			} else {
+		if index := slices.Index(p.queries, request); index >= 0 {
+			if ctx.Err() == nil {
 				request.results = selections
+			} else if request.results == nil {
+				p.queries = slices.Delete(p.queries, index, index+1)
 			}
 		}
 	}()
@@ -213,11 +218,8 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 	}
 	p.mu.Lock()
 	var results map[string]selection
-	for _, query := range p.queries {
-		if query.queryID == message.QueryID {
-			results = query.results
-			break
-		}
+	if index := p.queryIndex(message.QueryID); index >= 0 {
+		results = p.queries[index].results
 	}
 	target, ok := results[message.ResultID]
 	p.mu.Unlock()
