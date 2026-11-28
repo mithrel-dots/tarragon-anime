@@ -448,7 +448,7 @@ func (s *Service) ContinueWatching(ctx context.Context, limit int) ([]Resume, er
 
 // ResumeMedia continues an anime from the last watched episode.
 func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
-	reportActionProgress(ctx, "Finding episode…")
+	streamlog.ReportActionProgress(ctx, "Finding episode…")
 	episodes, err := s.Episodes(ctx, mediaID)
 	if err != nil {
 		return err
@@ -549,7 +549,7 @@ func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int) error {
 	if mediaID <= 0 || episodeNumber <= 0 {
 		return fmt.Errorf("invalid episode %s", episode.ResultID())
 	}
-	reportActionProgress(ctx, "Finding episode…")
+	streamlog.ReportActionProgress(ctx, "Finding episode…")
 	episodes, media, err := s.refreshEpisodes(ctx, mediaID)
 	if err != nil {
 		return err
@@ -568,7 +568,7 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 	if episode.MediaID <= 0 || episode.Number <= 0 {
 		return fmt.Errorf("invalid episode %s", episode.ResultID())
 	}
-	reportActionProgress(ctx, "Finding episode…")
+	streamlog.ReportActionProgress(ctx, "Finding episode…")
 	episodes, err := s.availableEpisodes(ctx, episode.MediaID)
 	if err != nil {
 		return err
@@ -581,14 +581,14 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 }
 
 func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int, exactMAL *anilist.Media) error {
-	reportActionProgress(ctx, "Resolving stream…")
+	streamlog.ReportActionProgress(ctx, "Resolving stream…")
 	stream, episode, err := s.resolveEpisodeStream(ctx, episodes[index], exactMAL)
 	if err != nil {
 		return err
 	}
 	malID := s.mediaMALID(ctx, episode)
 	start := s.resumePosition(ctx, episode)
-	reportActionProgress(ctx, "Starting mpv…")
+	streamlog.ReportActionProgress(ctx, "Starting mpv…")
 	s.logger.Printf("stream served provider=%s media_id=%d episode=%d", episode.Provider, episode.MediaID, episode.Number)
 	session, err := s.player.Play(ctx, stream, episode.Title, start)
 	if err != nil {

@@ -18,6 +18,32 @@ var sequence atomic.Uint64
 
 type contextKey struct{}
 
+type actionProgressKey struct{}
+
+type actionProgress struct {
+	mu     sync.Mutex
+	report func(string)
+}
+
+// WithActionProgress attaches a callback for user-facing playback stages.
+func WithActionProgress(ctx context.Context, report func(string)) context.Context {
+	return context.WithValue(ctx, actionProgressKey{}, &actionProgress{report: report})
+}
+
+// ReportActionProgress delivers a static, non-secret message if the caller is
+// still active. Concurrent provider attempts share and serialize the callback.
+func ReportActionProgress(ctx context.Context, message string) {
+	progress, _ := ctx.Value(actionProgressKey{}).(*actionProgress)
+	if progress == nil || progress.report == nil {
+		return
+	}
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	if ctx.Err() == nil {
+		progress.report(message)
+	}
+}
+
 type trace struct {
 	logger           *log.Logger
 	id, provider     string

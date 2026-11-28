@@ -1,19 +1,14 @@
 package anime
 
-import "context"
+import (
+	"context"
 
-type actionProgressKey struct{}
+	"tarragon-anime/internal/streamlog"
+)
 
 // WithActionProgress attaches a reporter for the stages of a playback action.
-// The action calls report synchronously, before it returns.
 func WithActionProgress(ctx context.Context, report func(string)) context.Context {
-	return context.WithValue(ctx, actionProgressKey{}, report)
-}
-
-func reportActionProgress(ctx context.Context, message string) {
-	if report, _ := ctx.Value(actionProgressKey{}).(func(string)); report != nil && ctx.Err() == nil {
-		report(message)
-	}
+	return streamlog.WithActionProgress(ctx, report)
 }
 
 // WatchChanges subscribes to changes to saved watch history and AniList sign-in.

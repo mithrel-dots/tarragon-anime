@@ -132,6 +132,12 @@ retry:
 	defer cancel()
 	select {
 	case <-session.done:
+	case <-r.done:
+	default:
+		streamlog.ReportActionProgress(wait, "Waiting for verification in the browser window…")
+	}
+	select {
+	case <-session.done:
 		return session.err
 	case <-r.done:
 		return ErrClosed

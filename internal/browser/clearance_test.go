@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tarragon-anime/internal/streamlog"
 )
 
 // fakeClearance stands in for the visible window so the challenge workflow can
@@ -166,7 +168,14 @@ func TestChallengeReportsPendingWhileAHumanIsNeeded(t *testing.T) {
 	})
 	resolver.newClearance = func(context.Context, Options, string) (clearance, error) { return window, nil }
 
-	_, err := resolver.Capture(t.Context(), testRequest())
+	reports := 0
+	ctx := streamlog.WithActionProgress(t.Context(), func(message string) {
+		reports++
+		if message != "Waiting for verification in the browser window…" {
+			t.Errorf("unexpected playback progress: %q", message)
+		}
+	})
+	_, err := resolver.Capture(ctx, testRequest())
 	if !errors.Is(err, ErrClearancePending) {
 		t.Fatalf("Capture() = %v, want ErrClearancePending", err)
 	}
@@ -174,8 +183,11 @@ func TestChallengeReportsPendingWhileAHumanIsNeeded(t *testing.T) {
 	if !resolver.clearancePending() {
 		t.Fatal("clearance window was closed while still unsolved")
 	}
-	if _, err := resolver.Capture(t.Context(), testRequest()); !errors.Is(err, ErrClearancePending) {
+	if _, err := resolver.Capture(ctx, testRequest()); !errors.Is(err, ErrClearancePending) {
 		t.Fatalf("second Capture() = %v, want ErrClearancePending", err)
+	}
+	if reports != 1 {
+		t.Fatalf("progress reports = %d, want one for the capture that waited", reports)
 	}
 
 	window.pass()
