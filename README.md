@@ -11,8 +11,10 @@ Anime playback for Tarragon with AniList metadata and mpv.
 - Leave `@anime` open to see Continue Watching update when playback progress
   is saved. Closing the view stops its updates, not playback.
 - Launchers that display action progress can show what Play or Resume is
-  waiting for. Media rows also expose the public AniList page URL to compatible
-  cross-plugin actions, never the resolved stream URL.
+  waiting for. If another playback is already starting, a second click is
+  rejected rather than queued; you can still browse or edit lists.
+- Media rows expose the public AniList page URL to compatible cross-plugin
+  actions, never the resolved stream URL.
 
 These interactions use Tarragon's [scoped and live plugin protocol](https://github.com/mithrel-dots/TarraGon/blob/96f9db3/docs/plugins.md)
 over the existing Unix socket. After upgrading the plugin and its manifest,
