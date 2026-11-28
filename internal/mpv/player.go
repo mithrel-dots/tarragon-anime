@@ -92,6 +92,8 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 	cmd := exec.Command("mpv", args...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = p.logger.Writer()
+	startupCtx, cancelStartup := context.WithTimeout(ctx, p.timeout)
+	defer cancelStartup()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start mpv: %w", err)
 	}
@@ -99,7 +101,7 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 
-	conn, err := p.connect(ctx, socket, exited)
+	conn, err := connectIPC(startupCtx, socket, exited)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = os.Remove(socket)
@@ -109,9 +111,15 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 	go session.dispatchEvents()
 	go session.readIPC()
 	go session.wait(exited)
+	started := false
+	defer func() {
+		if !started {
+			session.kill()
+			session.Close()
+		}
+	}()
 
-	if _, err := session.command(ctx, "get_property", "mpv-version"); err != nil {
-		session.Close()
+	if _, err := session.command(startupCtx, "get_property", "mpv-version"); err != nil {
 		return nil, fmt.Errorf("initialize mpv IPC: %w", err)
 	}
 	commands := [][]any{
@@ -121,39 +129,35 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 		{"enable-section", "tarragon-anime"},
 	}
 	for _, command := range commands {
-		if _, err := session.command(ctx, command...); err != nil {
-			session.Close()
+		if _, err := session.command(startupCtx, command...); err != nil {
 			return nil, fmt.Errorf("configure mpv IPC: %w", err)
 		}
 	}
-	session.initialEntryID, err = session.Load(ctx, stream, title, start)
+	session.initialEntryID, err = session.Load(startupCtx, stream, title, start)
 	if err != nil {
-		session.Close()
 		return nil, fmt.Errorf("load initial file: %w", err)
 	}
+	started = true
 	return session, nil
 }
 
-func (p *Player) connect(ctx context.Context, socket string, exited <-chan error) (net.Conn, error) {
-	deadline := time.NewTimer(p.timeout)
-	defer deadline.Stop()
+func connectIPC(ctx context.Context, socket string, exited <-chan error) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		conn, err := net.DialTimeout("unix", socket, 100*time.Millisecond)
+		conn, err := dialer.DialContext(ctx, "unix", socket)
 		if err == nil {
 			return conn, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("waiting for socket %s: %w", socket, ctx.Err())
 		case err := <-exited:
 			if err == nil {
 				return nil, fmt.Errorf("mpv exited before opening its IPC socket")
 			}
 			return nil, err
-		case <-deadline.C:
-			return nil, fmt.Errorf("timed out waiting for socket %s", socket)
 		case <-ticker.C:
 		}
 	}

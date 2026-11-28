@@ -15,31 +15,40 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func TestPlayerRequiresAndUsesIPC(t *testing.T) {
+func setupMPVHelper(t *testing.T) (argsFile, commandsFile string) {
+	t.Helper()
 	dir := t.TempDir()
-	configHome := filepath.Join(dir, "config")
 	script := filepath.Join(dir, "mpv")
 	content := "#!/bin/sh\nexec \"$MPV_TEST_BINARY\" -test.run=TestMPVHelperProcess -- \"$@\"\n"
 	if err := os.WriteFile(script, []byte(content), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	argsFile := filepath.Join(dir, "args")
-	commandsFile := filepath.Join(dir, "commands")
+	argsFile = filepath.Join(dir, "args")
+	commandsFile = filepath.Join(dir, "commands")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("MPV_TEST_BINARY", os.Args[0])
 	t.Setenv("MPV_HELPER", "1")
 	t.Setenv("MPV_ARGS_FILE", argsFile)
 	t.Setenv("MPV_COMMANDS_FILE", commandsFile)
+	return argsFile, commandsFile
+}
+
+func TestPlayerRequiresAndUsesIPC(t *testing.T) {
+	argsFile, commandsFile := setupMPVHelper(t)
+	configHome := filepath.Join(t.TempDir(), "config")
 	t.Setenv("XDG_CONFIG_HOME", configHome)
 
 	player := New([]string{"--profile=anime"}, log.New(io.Discard, "", 0))
 	player.timeout = 2 * time.Second
-	session, err := player.Play(t.Context(), Stream{
+	playCtx, cancelPlay := context.WithCancel(t.Context())
+	session, err := player.Play(playCtx, Stream{
 		URL: "https://video.test/master.m3u8",
 		Headers: map[string]string{
 			"Referer":         "https://mkissa.to/watch?ids=4,5",
@@ -48,6 +57,7 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 		},
 		Subtitle: "https://sub.test/en.ass",
 	}, "Frieren - Episode 4", 15)
+	cancelPlay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +129,49 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 			t.Errorf("observer for %s not installed before load: %s", prop, commands)
 		}
 	}
+}
+
+func TestPlayerTimesOutAndCleansUpStalledInitialLoad(t *testing.T) {
+	argsFile, _ := setupMPVHelper(t)
+	pidFile := filepath.Join(t.TempDir(), "stalled-pid")
+	t.Setenv("MPV_STALLED_PID_FILE", pidFile)
+	player := New(nil, nil)
+	player.timeout = time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	session, err := player.Play(ctx, Stream{URL: "https://video.test/master.m3u8"}, "Stalled load", 0)
+	if session != nil {
+		session.Close()
+		t.Fatal("Play returned a session for an unfinished initial load")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || !strings.Contains(err.Error(), "load initial file") {
+		t.Fatalf("Play error = %v, caller context = %v; want the startup deadline during initial load", err, ctx.Err())
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(pidBytes))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid helper pid %q", pidBytes)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("mpv process %d was not reaped: %v", pid, err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range strings.Split(string(args), "\n") {
+		if socket, ok := strings.CutPrefix(arg, "--input-ipc-server="); ok {
+			if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("mpv IPC socket was not removed: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("missing mpv IPC socket argument")
 }
 
 func TestPlayerPreservesHTTPHeadersWithRealMPV(t *testing.T) {
@@ -842,6 +895,14 @@ func TestMPVHelperProcess(t *testing.T) {
 		file, _ := os.OpenFile(os.Getenv("MPV_COMMANDS_FILE"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		_, _ = file.Write(append(append([]byte(nil), scanner.Bytes()...), '\n'))
 		_ = file.Close()
+		if pidFile := os.Getenv("MPV_STALLED_PID_FILE"); pidFile != "" && bytes.Contains(request.Command, []byte(`"name":"loadfile"`)) {
+			if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				os.Exit(6)
+			}
+			for {
+				time.Sleep(time.Hour)
+			}
+		}
 		var data any = "ok"
 		switch {
 		case bytes.Contains(request.Command, []byte("master.m3u8")):
