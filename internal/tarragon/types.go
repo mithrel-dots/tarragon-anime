@@ -7,6 +7,7 @@ type Message struct {
 	Text     string `json:"text,omitempty"`
 	ResultID string `json:"result_id,omitempty"`
 	Action   string `json:"action,omitempty"`
+	ActionID string `json:"action_id,omitempty"`
 	Plugin   string `json:"plugin,omitempty"`
 }
 
@@ -48,11 +49,25 @@ type Payload struct {
 type response struct {
 	Type    string  `json:"type"`
 	QueryID string  `json:"query_id"`
+	Live    bool    `json:"live,omitempty"`
+	Final   bool    `json:"final,omitempty"`
 	Data    Payload `json:"data"`
 }
 
 type selectResponse struct {
-	Type    string `json:"type"`
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Type     string      `json:"type"`
+	ActionID string      `json:"action_id,omitempty"`
+	Success  bool        `json:"success"`
+	Message  string      `json:"message"`
+	Next     *actionNext `json:"next,omitempty"`
+}
+
+type actionNext struct {
+	Type string `json:"type"`
+}
+
+type actionProgress struct {
+	Type     string `json:"type"`
+	ActionID string `json:"action_id"`
+	Message  string `json:"message"`
 }

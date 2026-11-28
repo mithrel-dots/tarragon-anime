@@ -73,7 +73,7 @@ func TestDaemonNDJSONContract(t *testing.T) {
 		t.Fatalf("response = %#v", response)
 	}
 
-	if err := encoder.Encode(Message{Type: "select", QueryID: "q1", ResultID: "result", Action: "play"}); err != nil {
+	if err := encoder.Encode(Message{Type: "select", QueryID: "q1", ResultID: "result", Action: "play", ActionID: "a1"}); err != nil {
 		t.Fatal(err)
 	}
 	if !scanner.Scan() {
@@ -83,7 +83,7 @@ func TestDaemonNDJSONContract(t *testing.T) {
 	if err := json.Unmarshal(scanner.Bytes(), &selected); err != nil {
 		t.Fatal(err)
 	}
-	if selected.Type != "select_response" || !selected.Success {
+	if selected.Type != "select_response" || selected.ActionID != "a1" || !selected.Success {
 		t.Fatalf("select response = %#v", selected)
 	}
 	cancel()
@@ -101,10 +101,15 @@ type daemonTestClient struct {
 }
 
 type daemonWireMessage struct {
-	Type    string  `json:"type"`
-	QueryID string  `json:"query_id"`
-	Data    Payload `json:"data"`
-	Success bool    `json:"success"`
+	Type     string      `json:"type"`
+	QueryID  string      `json:"query_id"`
+	Data     Payload     `json:"data"`
+	Live     bool        `json:"live"`
+	Final    bool        `json:"final"`
+	ActionID string      `json:"action_id"`
+	Success  bool        `json:"success"`
+	Message  string      `json:"message"`
+	Next     *actionNext `json:"next"`
 }
 
 func startDaemonTestClient(t *testing.T, handler Handler) *daemonTestClient {
@@ -197,51 +202,42 @@ func (h *rapidRequestHandler) Request(ctx context.Context, _, text string) Paylo
 		<-ctx.Done()
 		h.canceled <- text
 	}
-	return Payload{Results: []Result{{ID: text, Label: text}}}
+	return Payload{Results: []Result{{ID: text, Label: text, Actions: []Action{{Name: "play"}}}}}
 }
 
 func (*rapidRequestHandler) Select(context.Context, Message) (bool, string) {
 	return true, "selected"
 }
 
-func TestDaemonRapidRequestsCancelSupersededQuery(t *testing.T) {
-	const requestCount = 20
+func TestDaemonEndCancelsOnlyNamedQuery(t *testing.T) {
 	handler := &rapidRequestHandler{
-		started:       make(chan string, requestCount),
-		canceled:      make(chan string, requestCount),
+		started:       make(chan string, 2),
+		canceled:      make(chan string, 2),
 		releaseLatest: make(chan struct{}),
 	}
+	release := sync.OnceFunc(func() { close(handler.releaseLatest) })
+	defer release()
 	client := startDaemonTestClient(t, handler)
 
-	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "query-0", Text: "first"})
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "first", Text: "first"})
 	if started := receive(t, handler.started); started != "first" {
 		t.Fatalf("first started request = %q", started)
 	}
-	for i := 1; i < requestCount-1; i++ {
-		sendDaemonMessage(t, client, Message{Type: "request", QueryID: fmt.Sprintf("query-%d", i), Text: fmt.Sprintf("middle-%d", i)})
-	}
 	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "query-latest", Text: "latest"})
-
-	startedOld := 1
-	for {
-		started := receive(t, handler.started)
-		if started == "latest" {
-			break
-		}
-		startedOld++
+	if started := receive(t, handler.started); started != "latest" {
+		t.Fatalf("second started request = %q", started)
 	}
-	for range startedOld {
-		if canceled := receive(t, handler.canceled); canceled == "latest" {
-			t.Fatal("latest request was canceled")
-		}
+	sendDaemonMessage(t, client, Message{Type: "end", QueryID: "first"})
+	if canceled := receive(t, handler.canceled); canceled != "first" {
+		t.Fatalf("canceled request = %q", canceled)
 	}
-	close(handler.releaseLatest)
+	release()
 	response := readDaemonMessage(t, client)
 	if response.Type != "response" || response.QueryID != "query-latest" || response.Data.Results[0].Label != "latest" {
 		t.Fatalf("response = %#v", response)
 	}
 
-	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query-latest", ResultID: "latest"})
+	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query-latest", ResultID: "latest", Action: "play"})
 	if selected := readDaemonMessage(t, client); selected.Type != "select_response" || !selected.Success {
 		t.Fatalf("message after latest response = %#v", selected)
 	}
@@ -311,12 +307,12 @@ func TestDaemonBoundsActiveRequests(t *testing.T) {
 }
 
 func TestDaemonKeepsReadingWhileWorkersAreSaturated(t *testing.T) {
-	const floodCount = maxConcurrentRequests * 8
 	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
 	handler := &boundedRequestHandler{
-		started: make(chan struct{}, floodCount),
+		started: make(chan struct{}, maxTrackedQueries),
 		release: release,
-		exited:  make(chan string, floodCount),
+		exited:  make(chan string, maxTrackedQueries),
 	}
 	client := startDaemonTestClient(t, handler)
 	for i := range maxConcurrentRequests {
@@ -326,20 +322,19 @@ func TestDaemonKeepsReadingWhileWorkersAreSaturated(t *testing.T) {
 	}
 	// Every worker is now stuck inside a handler, so further requests must not
 	// back up into the socket reader.
-	for i := range floodCount {
+	for i := range maxTrackedQueries - maxConcurrentRequests {
 		text := fmt.Sprintf("flood-%d", i)
 		sendDaemonMessage(t, client, Message{Type: "request", QueryID: text, Text: text})
+	}
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "overflow"})
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != "overflow" || len(reply.Data.Results) != 1 || reply.Data.Results[0].ID != "error" {
+		t.Fatalf("overflow response = %#v", reply)
 	}
 
 	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "flood-0", ResultID: "result"})
 	if selection := readDaemonMessage(t, client); selection.Type != "select_response" || selection.Success {
 		t.Fatalf("select response = %#v", selection)
 	}
-
-	if err := client.conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
 }
 
 type queuedSelectionHandler struct {
@@ -363,7 +358,7 @@ func (h *queuedSelectionHandler) Select(ctx context.Context, message Message) (b
 	return h.Plugin.Select(ctx, message)
 }
 
-func TestDaemonRejectsStalePlaybackWhileReplacementIsQueued(t *testing.T) {
+func TestDaemonRetainsAdvertisedActionsAcrossOverlappingQueries(t *testing.T) {
 	logger := log.New(io.Discard, "", 0)
 	handler := &queuedSelectionHandler{
 		Plugin:   NewPlugin(&fakeAnimeService{}, "anime", logger),
@@ -412,10 +407,20 @@ func TestDaemonRejectsStalePlaybackWhileReplacementIsQueued(t *testing.T) {
 		receive(t, handler.blocked)
 	}
 	request("q2", "play 154587 5")
-	selectResult("q1", "episode:154587:4", "play", false)
+	selectResult("q1", "episode:154587:4", "play", true)
 	selectResult("q2", "episode:154587:5", "play", false)
 	release()
-	readResponse("q2")
+	seen := make(map[string]bool)
+	for range maxConcurrentRequests + 1 {
+		reply := readDaemonMessage(t, client)
+		if reply.Type != "response" || seen[reply.QueryID] {
+			t.Fatalf("unexpected reply: %+v", reply)
+		}
+		seen[reply.QueryID] = true
+	}
+	if !seen["q2"] {
+		t.Fatal("missing queued q2 response")
+	}
 	selectResult("q2", "episode:154587:4", "play", false)
 	selectResult("q2", "episode:154587:5", "login", false)
 	selectResult("q2", "episode:154587:5", "play", true)
@@ -426,6 +431,7 @@ func TestDaemonRejectsStalePlaybackWhileReplacementIsQueued(t *testing.T) {
 	request("search", "frieren")
 	readResponse("search")
 	selectResult("search", "media:154587", "resume", true)
+	selectResult("search", "media:154587", "Episodes", false)
 	request("account", "login")
 	readResponse("account")
 	selectResult("account", "auth:login", "login", true)
@@ -453,7 +459,7 @@ func (*orderedRequestHandler) Select(context.Context, Message) (bool, string) {
 	return true, "selected"
 }
 
-func TestDaemonDropsSupersededOutOfOrderResponse(t *testing.T) {
+func TestDaemonSendsOutOfOrderResponsesForOverlappingQueries(t *testing.T) {
 	handler := &orderedRequestHandler{
 		started: make(chan string, 2),
 		first:   make(chan struct{}),
@@ -478,9 +484,8 @@ func TestDaemonDropsSupersededOutOfOrderResponse(t *testing.T) {
 	for range 2 {
 		receive(t, handler.exited)
 	}
-	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "second", ResultID: "second"})
-	if response := readDaemonMessage(t, client); response.Type != "select_response" {
-		t.Fatalf("message after stale completion = %#v", response)
+	if response := readDaemonMessage(t, client); response.Type != "response" || response.QueryID != "first" {
+		t.Fatalf("first response = %#v", response)
 	}
 }
 
@@ -545,32 +550,190 @@ func (h *synchronousSelectHandler) Select(context.Context, Message) (bool, strin
 	return true, "selected"
 }
 
-func TestDaemonSelectionRemainsSynchronous(t *testing.T) {
+func TestDaemonProcessesQueriesDuringTaggedSelection(t *testing.T) {
 	handler := &synchronousSelectHandler{
 		selectStarted:  make(chan struct{}),
 		releaseSelect:  make(chan struct{}),
 		requestStarted: make(chan struct{}),
 	}
 	client := startDaemonTestClient(t, handler)
+	release := sync.OnceFunc(func() { close(handler.releaseSelect) })
+	defer release()
 	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "query"})
 	if response := readDaemonMessage(t, client); response.Type != "response" || response.QueryID != "query" {
 		t.Fatalf("request response = %#v", response)
 	}
-	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query", ResultID: "result", Action: "play"})
+	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "query", ResultID: "result", Action: "play", ActionID: "in-flight"})
 	receive(t, handler.selectStarted)
 	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "next"})
-	select {
-	case <-handler.requestStarted:
-		t.Fatal("request started while selection was still running")
-	default:
-	}
-	close(handler.releaseSelect)
-	if response := readDaemonMessage(t, client); response.Type != "select_response" {
-		t.Fatalf("selection response = %#v", response)
-	}
 	receive(t, handler.requestStarted)
 	if response := readDaemonMessage(t, client); response.Type != "response" || response.QueryID != "next" {
 		t.Fatalf("request response = %#v", response)
+	}
+	for range 2 {
+		if progress := readDaemonMessage(t, client); progress.Type != "action_progress" || progress.ActionID != "in-flight" || progress.Message == "" {
+			t.Fatalf("playback heartbeat = %#v", progress)
+		}
+	}
+	release()
+	if response := readDaemonMessage(t, client); response.Type != "select_response" || response.ActionID != "in-flight" || !response.Success {
+		t.Fatalf("selection response = %#v", response)
+	}
+}
+
+type mutationHandler struct {
+	daemonHandler
+	started chan Message
+	release map[string]chan struct{}
+}
+
+func (h *mutationHandler) Request(context.Context, string, string) Payload {
+	return Payload{Results: []Result{{ID: "row", Actions: []Action{{Name: "watching", Type: "keep_open"}}}}}
+}
+
+func (h *mutationHandler) Select(ctx context.Context, message Message) (bool, string) {
+	h.started <- message
+	select {
+	case <-ctx.Done():
+	case <-h.release[message.ActionID]:
+	}
+	return message.ActionID != "a0", "Done"
+}
+
+func TestDaemonBoundsTaggedActionsAndRefreshesSuccessfulMutations(t *testing.T) {
+	handler := &mutationHandler{started: make(chan Message, maxConcurrentActions), release: make(map[string]chan struct{})}
+	for i := range maxConcurrentActions {
+		handler.release[fmt.Sprintf("a%d", i)] = make(chan struct{})
+	}
+	client := startDaemonTestClient(t, handler)
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "list", Text: "watching"})
+	if reply := readDaemonMessage(t, client); reply.Type != "response" {
+		t.Fatalf("query response = %#v", reply)
+	}
+	for i := range maxConcurrentActions + 1 {
+		id := fmt.Sprintf("a%d", i)
+		sendDaemonMessage(t, client, Message{Type: "select", QueryID: "list", ResultID: "row", Action: "watching", ActionID: id})
+		if i < maxConcurrentActions {
+			if started := receive(t, handler.started); started.ActionID != id {
+				t.Fatalf("started action = %#v", started)
+			}
+		}
+	}
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.ActionID != fmt.Sprintf("a%d", maxConcurrentActions) || reply.Success || reply.Next != nil {
+		t.Fatalf("overflow action = %#v", reply)
+	}
+	sendDaemonMessage(t, client, Message{Type: "end", QueryID: "list"})
+	for i := maxConcurrentActions - 1; i >= 0; i-- {
+		id := fmt.Sprintf("a%d", i)
+		close(handler.release[id])
+		reply := readDaemonMessage(t, client)
+		if reply.Type != "select_response" || reply.ActionID != id || reply.Success != (i != 0) {
+			t.Fatalf("outcome for %s = %#v", id, reply)
+		}
+		if i != 0 && (reply.Next == nil || reply.Next.Type != "refresh") || i == 0 && reply.Next != nil {
+			t.Fatalf("continuation for %s = %#v", id, reply.Next)
+		}
+	}
+	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "list", ResultID: "row", Action: "watching", ActionID: "ended"})
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.ActionID != "ended" || reply.Success {
+		t.Fatalf("ended action = %#v", reply)
+	}
+}
+
+type liveHandler struct {
+	daemonHandler
+	changes chan struct{}
+	stopped chan struct{}
+	next    atomic.Int32
+}
+
+func (h *liveHandler) WatchChanges() (<-chan struct{}, func()) {
+	return h.changes, func() { close(h.stopped) }
+}
+
+func (h *liveHandler) Request(_ context.Context, _, text string) Payload {
+	if text != "" {
+		return Payload{}
+	}
+	label := fmt.Sprintf("snapshot-%d", h.next.Add(1))
+	return Payload{Results: []Result{{ID: "row", Label: label}}}
+}
+
+func TestDaemonLiveUpdatesEndPerQueryAndKeepCapacityBounded(t *testing.T) {
+	handler := &liveHandler{changes: make(chan struct{}, 1), stopped: make(chan struct{})}
+	client := startDaemonTestClient(t, handler)
+	for i := range maxLiveQueries + 1 {
+		id := fmt.Sprintf("live-%d", i)
+		sendDaemonMessage(t, client, Message{Type: "request", QueryID: id})
+		if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != id || reply.Live != (i < maxLiveQueries) {
+			t.Fatalf("initial response = %#v", reply)
+		}
+	}
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "search", Text: "frieren"})
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.Live {
+		t.Fatalf("non-empty response = %#v", reply)
+	}
+	for i := 1; i < maxLiveQueries; i++ {
+		sendDaemonMessage(t, client, Message{Type: "end", QueryID: fmt.Sprintf("live-%d", i)})
+	}
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "live-0"})
+	refresh := readDaemonMessage(t, client)
+	if refresh.Type != "response" || refresh.QueryID != "live-0" || !refresh.Live {
+		t.Fatalf("solicited refresh = %#v", refresh)
+	}
+	handler.changes <- struct{}{}
+	if reply := readDaemonMessage(t, client); reply.Type != "live_update" || reply.QueryID != "live-0" || reply.Final ||
+		reply.Data.Results[0].Label == refresh.Data.Results[0].Label {
+		t.Fatalf("unpinned result replacement = %#v", reply)
+	}
+	sendDaemonMessage(t, client, Message{Type: "end", QueryID: "live-0"})
+	receive(t, handler.stopped)
+	sendDaemonMessage(t, client, Message{Type: "select", QueryID: "live-0", ResultID: "row", ActionID: "ended"})
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.ActionID != "ended" || reply.Success {
+		t.Fatalf("reply after ending live feed = %#v", reply)
+	}
+}
+
+type refreshingLiveHandler struct {
+	*liveHandler
+	canceled chan struct{}
+	release  chan struct{}
+	started  chan struct{}
+	count    atomic.Int32
+}
+
+func (h *refreshingLiveHandler) Request(ctx context.Context, queryID, text string) Payload {
+	if h.count.Add(1) == 2 {
+		close(h.started)
+		<-ctx.Done()
+		close(h.canceled)
+		<-h.release
+	}
+	return h.liveHandler.Request(ctx, queryID, text)
+}
+
+func TestDaemonRefreshSupersedesInFlightLiveRebuild(t *testing.T) {
+	handler := &refreshingLiveHandler{
+		liveHandler: &liveHandler{changes: make(chan struct{}, 1), stopped: make(chan struct{})},
+		canceled:    make(chan struct{}), release: make(chan struct{}), started: make(chan struct{}),
+	}
+	client := startDaemonTestClient(t, handler)
+	release := sync.OnceFunc(func() { close(handler.release) })
+	defer release()
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "live"})
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || !reply.Live {
+		t.Fatalf("initial reply = %#v", reply)
+	}
+	handler.changes <- struct{}{}
+	receive(t, handler.started)
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "live"})
+	receive(t, handler.canceled)
+	if count := handler.count.Load(); count != 2 {
+		t.Fatalf("refresh raced with canceled rebuild; requests = %d", count)
+	}
+	release()
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != "live" || !reply.Live || reply.Data.Results[0].Label != "snapshot-3" {
+		t.Fatalf("replayed reply = %#v", reply)
 	}
 }
 
