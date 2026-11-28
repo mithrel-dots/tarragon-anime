@@ -2,6 +2,22 @@
 
 Anime playback for Tarragon with AniList metadata and mpv.
 
+## Launcher interactions
+
+- Choose **Episodes** on a title to browse episodes in order. In a launcher
+  with navigation support, Back returns to the previous view.
+- Move a title to **watching**, **planning**, or **completed** without closing
+  the list. Tarragon refreshes the list after a successful move.
+- Leave `@anime` open to see Continue Watching update when playback progress
+  is saved. Closing the view stops its updates, not playback.
+- Launchers that display action progress can show what Play or Resume is
+  waiting for. Media rows also expose the public AniList page URL to compatible
+  cross-plugin actions, never the resolved stream URL.
+
+These interactions use Tarragon's [scoped and live plugin protocol](https://github.com/mithrel-dots/TarraGon/blob/96f9db3/docs/plugins.md)
+over the existing Unix socket. After upgrading the plugin and its manifest,
+restart the plugin so Tarragon registers the new capabilities.
+
 ## AniList sync after upgrading
 
 Your local watch history is retained. Older queued updates with no verifiable

@@ -12,7 +12,7 @@ lifecycle_mode = "daemon"
 prefix = "anime"
 require_prefix = true
 provides_general_suggestions = false
-capabilities = ["suggest", "icon"]
+capabilities = ["suggest", "icon", "end", "action_id"]
 build_dependencies = ["go", "mpv"]
 `
 )
