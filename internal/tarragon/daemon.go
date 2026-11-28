@@ -71,6 +71,7 @@ type actionEvent struct {
 	progress *actionProgress
 	final    selectResponse
 	queryID  string
+	playback bool
 }
 
 // The Run loop owns all connection state. Workers report completions without
@@ -87,6 +88,8 @@ type daemonRun struct {
 	actions      chan actionEvent
 	actionCount  int
 	queryActions map[string]int
+
+	playbackInFlight bool
 
 	watch     <-chan struct{}
 	stopWatch func()
@@ -159,6 +162,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 				}
 			} else {
 				run.actionCount--
+				if event.playback {
+					run.playbackInFlight = false
+				}
 				run.queryActions[event.queryID]--
 				if run.queryActions[event.queryID] == 0 {
 					delete(run.queryActions, event.queryID)
@@ -404,13 +410,19 @@ func (r *daemonRun) selectResult(message Message) {
 	if query := r.queries[message.QueryID]; query != nil && (message.Plugin == "" || message.Plugin == r.name) {
 		action, offered = selectableAction(query.results, message)
 	}
+	playback := action == "play" || action == "resume"
 	switch {
 	case !offered:
 		reply.Message = "Selection is stale or unavailable; search again"
+	case playback && r.playbackInFlight:
+		reply.Message = "Another playback is starting; try again"
 	case r.actionCount >= maxConcurrentActions:
 		reply.Message = "Too many anime actions in progress; try again"
 	default:
 		message.Action = action
+		if playback {
+			r.playbackInFlight = true
+		}
 		r.actionCount++
 		r.queryActions[message.QueryID]++
 		go r.runAction(message, reply)
@@ -460,7 +472,8 @@ func (r *daemonRun) runAction(message Message, reply selectResponse) {
 	}
 	ctx, stopProgress := context.WithCancel(r.ctx)
 	defer stopProgress()
-	if message.ActionID != "" && (message.Action == "play" || message.Action == "resume") {
+	playback := message.Action == "play" || message.Action == "resume"
+	if message.ActionID != "" && playback {
 		go func() {
 			ticker := time.NewTicker(playbackProgressEvery)
 			defer ticker.Stop()
@@ -487,7 +500,7 @@ func (r *daemonRun) runAction(message Message, reply selectResponse) {
 		}
 	}
 	select {
-	case r.actions <- actionEvent{final: reply, queryID: message.QueryID}:
+	case r.actions <- actionEvent{final: reply, queryID: message.QueryID, playback: playback}:
 	case <-r.ctx.Done():
 	}
 }

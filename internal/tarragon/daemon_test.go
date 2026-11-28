@@ -581,6 +581,79 @@ func TestDaemonProcessesQueriesDuringTaggedSelection(t *testing.T) {
 	}
 }
 
+type playbackAdmissionHandler struct {
+	started chan Message
+	release chan struct{}
+}
+
+func (*playbackAdmissionHandler) Request(context.Context, string, string) Payload {
+	return Payload{Results: []Result{{ID: "row", Actions: []Action{{Name: "play"}, {Name: "resume"}, {Name: "open"}}}}}
+}
+
+func (h *playbackAdmissionHandler) Select(ctx context.Context, message Message) (bool, string) {
+	h.started <- message
+	if message.ActionID != "first" {
+		return true, "Done"
+	}
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+	}
+	return false, "Playback failed"
+}
+
+func TestDaemonRejectsOverlappingPlaybackWhileOtherActionsRun(t *testing.T) {
+	handler := &playbackAdmissionHandler{started: make(chan Message, 6), release: make(chan struct{})}
+	client := startDaemonTestClient(t, handler)
+	for _, id := range []string{"first-view", "other-view"} {
+		sendDaemonMessage(t, client, Message{Type: "request", QueryID: id})
+		if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != id {
+			t.Fatalf("query response = %#v", reply)
+		}
+	}
+	click := func(queryID, actionID, action string) {
+		t.Helper()
+		sendDaemonMessage(t, client, Message{Type: "select", QueryID: queryID, ResultID: "row", Action: action, ActionID: actionID})
+	}
+	final := func(id string, success bool) daemonWireMessage {
+		t.Helper()
+		for {
+			reply := readDaemonMessage(t, client)
+			if reply.Type == "action_progress" && reply.ActionID == "first" {
+				continue
+			}
+			if reply.Type != "select_response" || reply.ActionID != id || reply.Success != success {
+				t.Fatalf("outcome for %s = %#v", id, reply)
+			}
+			return reply
+		}
+	}
+	click("first-view", "first", "play")
+	if started := receive(t, handler.started); started.ActionID != "first" {
+		t.Fatalf("started action = %#v", started)
+	}
+	click("other-view", "second", "resume")
+	if reply := final("second", false); reply.Message != "Another playback is starting; try again" {
+		t.Fatalf("overlapping playback response = %#v", reply)
+	}
+	click("other-view", "non-playback", "open")
+	if started := receive(t, handler.started); started.ActionID != "non-playback" {
+		t.Fatalf("started action = %#v", started)
+	}
+	final("non-playback", true)
+
+	click("other-view", "default-play", "")
+	final("default-play", false)
+	close(handler.release)
+	final("first", false)
+
+	click("other-view", "retry", "resume")
+	if started := receive(t, handler.started); started.ActionID != "retry" {
+		t.Fatalf("started action = %#v", started)
+	}
+	final("retry", true)
+}
+
 type mutationHandler struct {
 	daemonHandler
 	started chan Message
