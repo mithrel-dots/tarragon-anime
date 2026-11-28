@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tarragon-anime/internal/anime"
 )
 
 type daemonHandler struct{}
@@ -388,7 +390,9 @@ func TestDaemonRetainsAdvertisedActionsAcrossOverlappingQueries(t *testing.T) {
 			t.Fatalf("selection %+v = %#v, want success %t", message, reply, success)
 		}
 		if success {
-			if selected := receive(t, handler.selected); selected != message {
+			selected := receive(t, handler.selected)
+			selected.admitted, selected.target = false, selection{}
+			if selected != message {
 				t.Fatalf("dispatched %+v, want %+v", selected, message)
 			}
 		} else {
@@ -807,6 +811,95 @@ func TestDaemonRefreshSupersedesInFlightLiveRebuild(t *testing.T) {
 	release()
 	if reply := readDaemonMessage(t, client); reply.Type != "response" || reply.QueryID != "live" || !reply.Live || reply.Data.Results[0].Label != "snapshot-3" {
 		t.Fatalf("replayed reply = %#v", reply)
+	}
+}
+
+type liveResumeService struct {
+	fakeAnimeService
+	changes        chan struct{}
+	stopped        chan struct{}
+	rebuilding     chan struct{}
+	releaseRebuild chan struct{}
+	resumedMedia   chan int
+	snapshots      atomic.Int32
+}
+
+func (s *liveResumeService) WatchChanges() (<-chan struct{}, func()) {
+	return s.changes, func() { close(s.stopped) }
+}
+
+func (s *liveResumeService) ContinueWatching(ctx context.Context, limit int) ([]anime.Resume, error) {
+	if s.snapshots.Add(1) == 1 {
+		return s.fakeAnimeService.ContinueWatching(ctx, limit)
+	}
+	close(s.rebuilding)
+	<-s.releaseRebuild
+	return nil, nil
+}
+
+func (s *liveResumeService) ResumeMedia(_ context.Context, mediaID int) error {
+	s.resumedMedia <- mediaID
+	return nil
+}
+
+type delayedResumeHandler struct {
+	*Plugin
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *delayedResumeHandler) Select(ctx context.Context, message Message) (bool, string) {
+	h.started <- struct{}{}
+	<-h.release
+	return h.Plugin.Select(ctx, message)
+}
+
+func TestDaemonAdmittedResumeSurvivesLiveReplacementAndEnd(t *testing.T) {
+	service := &liveResumeService{
+		changes: make(chan struct{}, 1), stopped: make(chan struct{}),
+		rebuilding: make(chan struct{}), releaseRebuild: make(chan struct{}), resumedMedia: make(chan int, 1),
+	}
+	handler := &delayedResumeHandler{
+		Plugin:  NewPlugin(service, "anime", log.New(io.Discard, "", 0)),
+		started: make(chan struct{}, 2), release: make(chan struct{}),
+	}
+	client := startDaemonTestClient(t, handler)
+	finishRebuild := sync.OnceFunc(func() { close(service.releaseRebuild) })
+	finishResume := sync.OnceFunc(func() { close(handler.release) })
+	defer finishRebuild()
+	defer finishResume()
+
+	sendDaemonMessage(t, client, Message{Type: "request", QueryID: "live"})
+	const oldRow = "media:154587"
+	if reply := readDaemonMessage(t, client); reply.Type != "response" || !reply.Live ||
+		len(reply.Data.Results) != 2 || reply.Data.Results[0].ID != oldRow {
+		t.Fatalf("initial snapshot = %#v", reply)
+	}
+	service.changes <- struct{}{}
+	receive(t, service.rebuilding)
+	resume := Message{Type: "select", QueryID: "live", ResultID: oldRow, Action: "resume"}
+	sendDaemonMessage(t, client, resume)
+	receive(t, handler.started)
+
+	finishRebuild()
+	if reply := readDaemonMessage(t, client); reply.Type != "live_update" || reply.QueryID != "live" ||
+		len(reply.Data.Results) != 1 || reply.Data.Results[0].ID != "auth:login" {
+		t.Fatalf("replacement snapshot = %#v", reply)
+	}
+	resume.ActionID = "stale"
+	sendDaemonMessage(t, client, resume)
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || reply.ActionID != "stale" || reply.Success {
+		t.Fatalf("selection from replacement snapshot = %#v", reply)
+	}
+	sendDaemonMessage(t, client, Message{Type: "end", QueryID: "live"})
+	receive(t, service.stopped)
+
+	finishResume()
+	if reply := readDaemonMessage(t, client); reply.Type != "select_response" || !reply.Success {
+		t.Fatalf("previously admitted selection = %#v", reply)
+	}
+	if mediaID := receive(t, service.resumedMedia); mediaID != 154587 {
+		t.Fatalf("resumed AniList ID %d, want 154587", mediaID)
 	}
 }
 

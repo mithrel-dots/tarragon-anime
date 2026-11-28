@@ -35,10 +35,6 @@ type changeWatcher interface {
 	WatchChanges() (<-chan struct{}, func())
 }
 
-type queryForgetter interface {
-	Forget(queryID string)
-}
-
 type Daemon struct {
 	endpoint string
 	name     string
@@ -70,7 +66,6 @@ type requestResult struct {
 type actionEvent struct {
 	progress *actionProgress
 	final    selectResponse
-	queryID  string
 	playback bool
 }
 
@@ -81,13 +76,12 @@ type daemonRun struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
-	queries      map[string]*queryState
-	active       map[string]*requestJob
-	order        uint64
-	requests     chan requestResult
-	actions      chan actionEvent
-	actionCount  int
-	queryActions map[string]int
+	queries     map[string]*queryState
+	active      map[string]*requestJob
+	order       uint64
+	requests    chan requestResult
+	actions     chan actionEvent
+	actionCount int
 
 	playbackInFlight bool
 
@@ -120,10 +114,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	run := daemonRun{
 		Daemon: d, ctx: runCtx, cancel: cancel,
 		queries: make(map[string]*queryState), active: make(map[string]*requestJob),
-		requests:     make(chan requestResult, maxConcurrentRequests),
-		actions:      make(chan actionEvent, maxPendingReplies),
-		queryActions: make(map[string]int),
-		out:          make(chan any, maxPendingReplies),
+		requests: make(chan requestResult, maxConcurrentRequests),
+		actions:  make(chan actionEvent, maxPendingReplies),
+		out:      make(chan any, maxPendingReplies),
 	}
 	defer run.closeWatch()
 
@@ -164,13 +157,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 				run.actionCount--
 				if event.playback {
 					run.playbackInFlight = false
-				}
-				run.queryActions[event.queryID]--
-				if run.queryActions[event.queryID] == 0 {
-					delete(run.queryActions, event.queryID)
-					if run.queries[event.queryID] == nil {
-						run.forget(event.queryID)
-					}
 				}
 				run.emit(event.final)
 			}
@@ -277,21 +263,12 @@ func (r *daemonRun) end(id string) {
 	if job := r.active[id]; job != nil {
 		job.cancel()
 	}
-	if r.queryActions[id] == 0 {
-		r.forget(id)
-	}
 	for _, query := range r.queries {
 		if query.live {
 			return
 		}
 	}
 	r.closeWatch()
-}
-
-func (r *daemonRun) forget(id string) {
-	if handler, ok := r.handler.(queryForgetter); ok {
-		handler.Forget(id)
-	}
 }
 
 func (r *daemonRun) startRequests() {
@@ -312,8 +289,7 @@ func (r *daemonRun) startRequests() {
 		job := &requestJob{query: next, cancel: cancel, push: !next.pending}
 		message := next.message
 		next.pending, next.dirty = false, false
-		// Keep this slot until the worker returns, even after cancellation.
-		// Successive rounds must not race to update the handler's query cache.
+		// A canceled worker still counts against the concurrency limit until it returns.
 		r.active[message.QueryID] = job
 		go func() {
 			var payload Payload
@@ -406,11 +382,11 @@ func (r *daemonRun) invalidate(open bool) {
 
 func (r *daemonRun) selectResult(message Message) {
 	reply := selectResponse{Type: "select_response", ActionID: message.ActionID}
-	action, offered := "", false
+	offered := false
 	if query := r.queries[message.QueryID]; query != nil && (message.Plugin == "" || message.Plugin == r.name) {
-		action, offered = selectableAction(query.results, message)
+		message, offered = selectableAction(query.results, message)
 	}
-	playback := action == "play" || action == "resume"
+	playback := message.Action == "play" || message.Action == "resume"
 	switch {
 	case !offered:
 		reply.Message = "Selection is stale or unavailable; search again"
@@ -419,34 +395,34 @@ func (r *daemonRun) selectResult(message Message) {
 	case r.actionCount >= maxConcurrentActions:
 		reply.Message = "Too many anime actions in progress; try again"
 	default:
-		message.Action = action
 		if playback {
 			r.playbackInFlight = true
 		}
 		r.actionCount++
-		r.queryActions[message.QueryID]++
 		go r.runAction(message, reply)
 		return
 	}
 	r.emit(reply)
 }
 
-func selectableAction(payload Payload, message Message) (string, bool) {
+func selectableAction(payload Payload, message Message) (Message, bool) {
 	for _, result := range payload.Results {
 		if result.ID != message.ResultID || message.ResultID == "" {
 			continue
 		}
+		message.admitted, message.target = true, result.target
 		if len(result.Actions) == 0 && message.Action == "" {
-			return "", true
+			return message, true
 		}
 		for index, action := range result.Actions {
 			if (message.Action == action.Name || message.Action == "" && index == 0) &&
 				(action.Type == "" || action.Type == "keep_open") {
-				return action.Name, true
+				message.Action = action.Name
+				return message, true
 			}
 		}
 	}
-	return "", false
+	return Message{}, false
 }
 
 func (r *daemonRun) runAction(message Message, reply selectResponse) {
@@ -500,7 +476,7 @@ func (r *daemonRun) runAction(message Message, reply selectResponse) {
 		}
 	}
 	select {
-	case r.actions <- actionEvent{final: reply, queryID: message.QueryID, playback: playback}:
+	case r.actions <- actionEvent{final: reply, playback: playback}:
 	case <-r.ctx.Done():
 	}
 }

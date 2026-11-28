@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 	"log"
-	"strconv"
-	"sync"
 	"testing"
 
 	"tarragon-anime/internal/anime"
@@ -88,7 +86,15 @@ func (f *fakeAnimeService) PlayEpisode(_ context.Context, episode anime.Episode)
 	return nil
 }
 
-func TestPluginOpensOrderedEpisodesAndRetainsParentSelection(t *testing.T) {
+func selectFromPayload(ctx context.Context, plugin *Plugin, payload Payload, message Message) (bool, string) {
+	admitted, ok := selectableAction(payload, message)
+	if !ok {
+		return false, "Selection was not offered"
+	}
+	return plugin.Select(ctx, admitted)
+}
+
+func TestPluginOpensOrderedEpisodes(t *testing.T) {
 	service := &fakeAnimeService{}
 	plugin := NewPlugin(service, "custom-plugin", log.New(io.Discard, "", 0))
 	search := plugin.Request(t.Context(), "search-query", "frieren")
@@ -107,51 +113,36 @@ func TestPluginOpensOrderedEpisodesAndRetainsParentSelection(t *testing.T) {
 		episodes.Results[0].Ref != nil {
 		t.Fatalf("episode payload = %#v", episodes)
 	}
-	success, message := plugin.Select(t.Context(), Message{
+	success, message := selectFromPayload(t.Context(), plugin, episodes, Message{
 		Type: "select", QueryID: "episodes-query", ResultID: "episode:154587:4", Action: "play", Plugin: "custom-plugin",
 	})
 	if !success || message != "Started playback" || service.played.Number != 4 {
 		t.Fatalf("Select() = %v, %q, played %#v", success, message, service.played)
 	}
-	success, message = plugin.Select(t.Context(), Message{
-		QueryID: "search-query", ResultID: "media:154587", Action: "resume",
-	})
-	if !success || service.resumed != 154587 {
-		t.Fatalf("parent Select() = %v, %q, resumed %d", success, message, service.resumed)
-	}
-	if success, _ := plugin.Select(t.Context(), Message{
-		QueryID: "episodes-query", ResultID: "media:154587", Action: "resume",
-	}); success {
-		t.Fatal("accepted a result from a different query")
-	}
 }
 
-func TestPluginRejectsStaleSelection(t *testing.T) {
+func TestPluginRejectsUnadmittedSelection(t *testing.T) {
 	plugin := NewPlugin(&fakeAnimeService{}, "custom-plugin", log.New(io.Discard, "", 0))
-	success, _ := plugin.Select(t.Context(), Message{QueryID: "old", ResultID: "episode:1:1", Action: "play"})
+	success, _ := plugin.Select(t.Context(), Message{QueryID: "old", ResultID: "auth:login", Action: "login"})
 	if success {
-		t.Fatal("Select() accepted stale selection")
+		t.Fatal("Select() accepted an unadmitted action")
 	}
 }
 
-func TestPluginPlaysNumberedRequestOnlyOnRegisteredSelection(t *testing.T) {
+func TestPluginPlaysNumberedRequestOnlyOnOfferedSelection(t *testing.T) {
 	service := &fakeAnimeService{}
 	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
 	payload := plugin.Request(t.Context(), "current", "play 154587 4")
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	plugin.Request(cancelled, "cancelled", "play 154587 4")
 	if payload.Ordered || len(payload.Results) != 1 || payload.Results[0].ID != "episode:154587:4" ||
 		len(payload.Results[0].Actions) != 1 || payload.Results[0].Actions[0].Name != "play" {
 		t.Fatalf("numbered suggestion = %#v", payload.Results)
 	}
 	for _, message := range []Message{
-		{QueryID: "cancelled", ResultID: "episode:154587:4", Action: "play"},
 		{QueryID: "current", ResultID: "episode:154587:5", Action: "play"},
 		{QueryID: "current", ResultID: "episode:154587:4", Action: "resume"},
 		{QueryID: "current", ResultID: "episode:154587:4", Action: "play", Plugin: "other"},
 	} {
-		if success, _ := plugin.Select(t.Context(), message); success {
+		if success, _ := selectFromPayload(t.Context(), plugin, payload, message); success {
 			t.Errorf("accepted invalid selection: %+v", message)
 		}
 	}
@@ -159,89 +150,16 @@ func TestPluginPlaysNumberedRequestOnlyOnRegisteredSelection(t *testing.T) {
 		t.Fatal("request or invalid selection triggered playback")
 	}
 	message := Message{QueryID: "current", ResultID: payload.Results[0].ID, Action: "play"}
-	if success, text := plugin.Select(t.Context(), message); !success || text != "Started playback" {
+	if success, text := selectFromPayload(t.Context(), plugin, payload, message); !success || text != "Started playback" {
 		t.Fatalf("Select() = %t, %q", success, text)
 	}
 	if service.numbered.MediaID != 154587 || service.numbered.Number != 4 || service.played.Number != 0 {
 		t.Fatalf("unexpected playback: numbered=%+v listed=%+v", service.numbered, service.played)
 	}
 	service.numbered = anime.Episode{}
-	plugin.Request(t.Context(), "current", "play 154587 0")
-	if success, _ := plugin.Select(t.Context(), message); success || service.numbered.Number != 0 {
+	replacement := plugin.Request(t.Context(), "current", "play 154587 0")
+	if success, _ := selectFromPayload(t.Context(), plugin, replacement, message); success || service.numbered.Number != 0 {
 		t.Fatal("invalid replacement left the old playback selection available")
-	}
-}
-
-func TestPluginKeepsBoundedSelections(t *testing.T) {
-	plugin := NewPlugin(&fakeAnimeService{}, "anime", log.New(io.Discard, "", 0))
-	for i := 0; i <= maxSelectionQueries; i++ {
-		plugin.Request(t.Context(), strconv.Itoa(i), "play 154587 4")
-	}
-	for queryID, want := range map[string]bool{"0": false, "1": true, strconv.Itoa(maxSelectionQueries): true} {
-		if success, _ := plugin.Select(t.Context(), Message{QueryID: queryID, ResultID: "episode:154587:4", Action: "play"}); success != want {
-			t.Errorf("query %s selection success = %v, want %v", queryID, success, want)
-		}
-	}
-	plugin.Forget("1")
-	if success, _ := plugin.Select(t.Context(), Message{QueryID: "1", ResultID: "episode:154587:4", Action: "play"}); success {
-		t.Fatal("selected a forgotten query")
-	}
-}
-
-type blockedSearchService struct {
-	fakeAnimeService
-	started chan struct{}
-	release chan struct{}
-}
-
-func (s *blockedSearchService) Search(ctx context.Context, text string) ([]anime.Media, error) {
-	close(s.started)
-	<-s.release
-	return s.fakeAnimeService.Search(ctx, text)
-}
-
-func TestPluginRetainsSelectionsUntilRefreshReplacesThem(t *testing.T) {
-	for _, operation := range []string{"complete", "forget", "cancel", "supersede"} {
-		t.Run(operation, func(t *testing.T) {
-			service := &blockedSearchService{started: make(chan struct{}), release: make(chan struct{})}
-			release := sync.OnceFunc(func() { close(service.release) })
-			defer release()
-			plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
-			old := Message{QueryID: "query", ResultID: "episode:154587:4", Action: "play"}
-			rebuild := Message{QueryID: "query", ResultID: "media:154587", Action: "resume"}
-			replacement := Message{QueryID: "query", ResultID: "episode:154587:5", Action: "play"}
-			assertSelectable := func(message Message, want bool) {
-				t.Helper()
-				if success, text := plugin.Select(t.Context(), message); success != want {
-					t.Errorf("select %s = %t, %q, want success %t", message.ResultID, success, text, want)
-				}
-			}
-
-			plugin.Request(t.Context(), "query", "play 154587 4")
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan Payload, 1)
-			go func() { done <- plugin.Request(ctx, "query", "frieren") }()
-			receive(t, service.started)
-
-			assertSelectable(old, true)
-			assertSelectable(rebuild, false)
-			switch operation {
-			case "forget":
-				plugin.Forget("query")
-				assertSelectable(old, false)
-			case "cancel":
-				cancel()
-			case "supersede":
-				plugin.Request(t.Context(), "query", "play 154587 5")
-			}
-			release()
-			receive(t, done)
-
-			assertSelectable(old, operation == "cancel")
-			assertSelectable(rebuild, operation == "complete")
-			assertSelectable(replacement, operation == "supersede")
-		})
 	}
 }
 
@@ -263,7 +181,7 @@ func TestPluginContinueWatchingIsDefaultForEmptyQuery(t *testing.T) {
 		t.Fatalf("actions = %#v", result.Actions)
 	}
 	requireAniListRef(t, result)
-	success, message := plugin.Select(t.Context(), Message{
+	success, message := selectFromPayload(t.Context(), plugin, payload, Message{
 		QueryID: "empty-query", ResultID: "media:154587", Action: "resume", Plugin: "anime",
 	})
 	if !success || message != "Resumed playback" || service.resumed != 154587 {
@@ -282,7 +200,7 @@ func TestPluginSearchExposesResumeAction(t *testing.T) {
 	if payload.Results[0].Actions[len(payload.Results[0].Actions)-1].Name != "open" {
 		t.Fatalf("actions = %#v", payload.Results[0].Actions)
 	}
-	success, _ := plugin.Select(t.Context(), Message{
+	success, _ := selectFromPayload(t.Context(), plugin, payload, Message{
 		QueryID: "search-query", ResultID: "media:154587", Action: "resume", Plugin: "anime",
 	})
 	if !success || service.resumed != 154587 {
@@ -304,7 +222,7 @@ func TestPluginAuthenticatedMediaActions(t *testing.T) {
 		}
 	}
 	for _, action := range []string{"watching", "planning", "completed", "open"} {
-		success, _ := plugin.Select(t.Context(), Message{
+		success, _ := selectFromPayload(t.Context(), plugin, payload, Message{
 			QueryID: "search-query", ResultID: "media:154587", Action: action, Plugin: "anime",
 		})
 		if !success {
@@ -347,7 +265,7 @@ func TestPluginLoginAndLogoutActions(t *testing.T) {
 	if login.Results[0].ID != "auth:login" || login.Results[0].Actions[0].Name != "login" {
 		t.Fatalf("login payload = %#v", login.Results)
 	}
-	success, message := plugin.Select(t.Context(), Message{
+	success, message := selectFromPayload(t.Context(), plugin, login, Message{
 		QueryID: "login-query", ResultID: "auth:login", Action: "login", Plugin: "anime",
 	})
 	if !success || message != "Opened AniList sign-in" || !service.loggedIn {
@@ -362,7 +280,7 @@ func TestPluginLoginAndLogoutActions(t *testing.T) {
 	if logout.Results[0].Actions[0].Name != "logout" {
 		t.Fatalf("logout payload = %#v", logout.Results)
 	}
-	success, _ = plugin.Select(t.Context(), Message{
+	success, _ = selectFromPayload(t.Context(), plugin, logout, Message{
 		QueryID: "logout-query", ResultID: "auth:logout", Action: "logout", Plugin: "anime",
 	})
 	if !success || !service.loggedOut {
@@ -381,7 +299,7 @@ func TestPluginHidesSignInWhenAuthenticated(t *testing.T) {
 	if status.ID != "auth:status" || len(status.Actions) != 0 || status.Description != "Signed in as mithrel" {
 		t.Fatalf("status result = %#v", status)
 	}
-	success, message := plugin.Select(t.Context(), Message{
+	success, message := selectFromPayload(t.Context(), plugin, payload, Message{
 		QueryID: "empty-query", ResultID: "auth:status", Action: "", Plugin: "anime",
 	})
 	if !success || message != "Already signed in to AniList" {
@@ -395,8 +313,8 @@ func TestPluginHidesSignInWhenAuthenticated(t *testing.T) {
 func TestPluginSignInFromEmptyQueryStartsLogin(t *testing.T) {
 	service := &fakeAnimeService{}
 	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
-	plugin.Request(t.Context(), "empty-query", "")
-	success, message := plugin.Select(t.Context(), Message{
+	payload := plugin.Request(t.Context(), "empty-query", "")
+	success, message := selectFromPayload(t.Context(), plugin, payload, Message{
 		QueryID: "empty-query", ResultID: "auth:login", Action: "login", Plugin: "anime",
 	})
 	if !success || message != "Opened AniList sign-in" || !service.loggedIn {

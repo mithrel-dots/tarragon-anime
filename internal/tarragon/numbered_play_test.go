@@ -90,7 +90,7 @@ func TestPluginSelectResolvesUnlistedEpisodeWithExactMAL(t *testing.T) {
 				t.Fatalf("Request() results = %+v, launched stream = %+v", payload.Results, player.stream)
 			}
 			result := payload.Results[0]
-			ok, message := plugin.Select(t.Context(), Message{QueryID: "query", ResultID: result.ID, Action: result.Actions[0].Name})
+			ok, message := selectFromPayload(t.Context(), plugin, payload, Message{QueryID: "query", ResultID: result.ID, Action: result.Actions[0].Name})
 			wantURL := ""
 			if tc.wantPlay {
 				wantURL = "https://video.test/2.m3u8"

@@ -9,6 +9,10 @@ type Message struct {
 	Action   string `json:"action,omitempty"`
 	ActionID string `json:"action_id,omitempty"`
 	Plugin   string `json:"plugin,omitempty"`
+
+	// Only the daemon can admit a selection and capture its target.
+	admitted bool
+	target   selection
 }
 
 type Action struct {
@@ -39,6 +43,8 @@ type Result struct {
 	PreviewPath string     `json:"preview_path,omitempty"`
 	Ref         *ResultRef `json:"ref,omitempty"`
 	Actions     []Action   `json:"actions,omitempty"`
+
+	target selection
 }
 
 type Payload struct {
