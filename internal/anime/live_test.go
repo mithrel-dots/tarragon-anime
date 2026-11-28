@@ -10,6 +10,7 @@ import (
 
 	"tarragon-anime/internal/mpv"
 	"tarragon-anime/internal/store"
+	"tarragon-anime/internal/streamlog"
 )
 
 func TestPlaybackActionProgress(t *testing.T) {
@@ -21,7 +22,7 @@ func TestPlaybackActionProgress(t *testing.T) {
 				defer service.Close()
 
 				var stages []string
-				ctx := WithActionProgress(t.Context(), func(stage string) { stages = append(stages, stage) })
+				ctx := streamlog.WithActionProgress(t.Context(), func(stage string) { stages = append(stages, stage) })
 				const mediaID = 154587
 				var err error
 				switch action {

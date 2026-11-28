@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"tarragon-anime/internal/anime"
+	"tarragon-anime/internal/streamlog"
 )
 
 const (
@@ -474,7 +474,7 @@ func (r *daemonRun) runAction(message Message, reply selectResponse) {
 			}
 		}()
 	}
-	success, text := r.handler.Select(anime.WithActionProgress(ctx, report), message)
+	success, text := r.handler.Select(streamlog.WithActionProgress(ctx, report), message)
 	mu.Lock()
 	finished = true
 	mu.Unlock()
