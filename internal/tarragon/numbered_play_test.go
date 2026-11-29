@@ -86,7 +86,7 @@ func TestPluginSelectResolvesUnlistedEpisodeWithExactMAL(t *testing.T) {
 			plugin := NewPlugin(service, "anime", logger)
 
 			payload := plugin.Request(t.Context(), "query", "play 195604 2")
-			if len(payload.Results) != 1 || len(payload.Results[0].Actions) != 1 || player.stream.URL != "" {
+			if len(payload.Results) != 1 || len(payload.Results[0].Actions) != 2 || player.stream.URL != "" {
 				t.Fatalf("Request() results = %+v, launched stream = %+v", payload.Results, player.stream)
 			}
 			result := payload.Results[0]

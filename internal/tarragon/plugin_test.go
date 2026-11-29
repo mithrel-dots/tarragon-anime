@@ -101,7 +101,7 @@ func TestPluginOpensOrderedEpisodes(t *testing.T) {
 	if search.Ordered || len(search.Results) != 1 {
 		t.Fatalf("search payload = %#v", search)
 	}
-	action := search.Results[0].Actions[1]
+	action := search.Results[0].Actions[2]
 	if action.Name != "Episodes" || action.Type != "open" || action.Title != "Episodes" ||
 		action.Destination == nil || *action.Destination != (Destination{Plugin: "custom-plugin", Text: "episodes 154587"}) {
 		t.Fatalf("episodes action = %#v", action)
@@ -110,7 +110,7 @@ func TestPluginOpensOrderedEpisodes(t *testing.T) {
 	episodes := plugin.Request(t.Context(), "episodes-query", action.Destination.Text)
 	if !episodes.Ordered || len(episodes.Results) != 2 || episodes.Results[0].ID != "episode:154587:4" ||
 		episodes.Results[1].ID != "episode:154587:10" || episodes.Results[0].Actions[0].Name != "play" ||
-		episodes.Results[0].Ref != nil {
+		episodes.Results[0].Actions[1].Name != openAniList || episodes.Results[0].Ref != nil {
 		t.Fatalf("episode payload = %#v", episodes)
 	}
 	success, message := selectFromPayload(t.Context(), plugin, episodes, Message{
@@ -118,6 +118,12 @@ func TestPluginOpensOrderedEpisodes(t *testing.T) {
 	})
 	if !success || message != "Started playback" || service.played.Number != 4 {
 		t.Fatalf("Select() = %v, %q, played %#v", success, message, service.played)
+	}
+	success, message = selectFromPayload(t.Context(), plugin, episodes, Message{
+		Type: "select", QueryID: "episodes-query", ResultID: "episode:154587:10", Action: openAniList, Plugin: "custom-plugin",
+	})
+	if !success || service.opened != 154587 || service.played.Number != 4 {
+		t.Fatalf("Select(open) = %v, %q, opened %d, played %#v", success, message, service.opened, service.played)
 	}
 }
 
@@ -134,7 +140,7 @@ func TestPluginPlaysNumberedRequestOnlyOnOfferedSelection(t *testing.T) {
 	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
 	payload := plugin.Request(t.Context(), "current", "play 154587 4")
 	if payload.Ordered || len(payload.Results) != 1 || payload.Results[0].ID != "episode:154587:4" ||
-		len(payload.Results[0].Actions) != 1 || payload.Results[0].Actions[0].Name != "play" {
+		len(payload.Results[0].Actions) != 2 || payload.Results[0].Actions[0].Name != "play" {
 		t.Fatalf("numbered suggestion = %#v", payload.Results)
 	}
 	for _, message := range []Message{
@@ -177,7 +183,7 @@ func TestPluginContinueWatchingIsDefaultForEmptyQuery(t *testing.T) {
 	if result.ID != "media:154587" || result.Description != "Next episode 5 of 28" {
 		t.Fatalf("result = %#v", result)
 	}
-	if result.Actions[0].Name != "resume" || result.Actions[1].Type != "open" {
+	if result.Actions[0].Name != "resume" || result.Actions[1].Name != openAniList || result.Actions[2].Type != "open" {
 		t.Fatalf("actions = %#v", result.Actions)
 	}
 	requireAniListRef(t, result)
@@ -197,7 +203,7 @@ func TestPluginSearchExposesResumeAction(t *testing.T) {
 	if payload.Results[0].Actions[0].Name != "resume" {
 		t.Fatalf("actions = %#v", payload.Results[0].Actions)
 	}
-	if payload.Results[0].Actions[len(payload.Results[0].Actions)-1].Name != "open" {
+	if payload.Results[0].Actions[1].Name != openAniList {
 		t.Fatalf("actions = %#v", payload.Results[0].Actions)
 	}
 	success, _ := selectFromPayload(t.Context(), plugin, payload, Message{
@@ -216,12 +222,12 @@ func TestPluginAuthenticatedMediaActions(t *testing.T) {
 		t.Fatalf("actions = %#v", payload.Results[0].Actions)
 	}
 	for index, action := range []string{"watching", "planning", "completed"} {
-		resultAction := payload.Results[0].Actions[index+2]
+		resultAction := payload.Results[0].Actions[index+3]
 		if resultAction.Name != action || resultAction.Type != "keep_open" {
 			t.Fatalf("action = %#v, want %s keep_open", resultAction, action)
 		}
 	}
-	for _, action := range []string{"watching", "planning", "completed", "open"} {
+	for _, action := range []string{"watching", "planning", "completed", openAniList} {
 		success, _ := selectFromPayload(t.Context(), plugin, payload, Message{
 			QueryID: "search-query", ResultID: "media:154587", Action: action, Plugin: "anime",
 		})

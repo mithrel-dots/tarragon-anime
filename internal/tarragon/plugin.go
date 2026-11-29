@@ -9,6 +9,8 @@ import (
 	"tarragon-anime/internal/anime"
 )
 
+const openAniList = "Open on AniList"
+
 type animeService interface {
 	Search(context.Context, string) ([]anime.Media, error)
 	Episodes(context.Context, int) ([]anime.Episode, error)
@@ -85,7 +87,7 @@ func (p *Plugin) Request(ctx context.Context, _, text string) Payload {
 			results = append(results, Result{
 				ID: episode.ResultID(), Label: fmt.Sprintf("Episode %d", episode.Number),
 				Description: episode.Title, Score: resultScore(index), Icon: "media-playback-start",
-				Category: "anime", Actions: []Action{{Name: "play"}},
+				Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}},
 				target: selection{episode: episode},
 			})
 		}
@@ -128,7 +130,7 @@ func (p *Plugin) Request(ctx context.Context, _, text string) Payload {
 		return Payload{Results: []Result{{
 			ID: episode.ResultID(), Label: fmt.Sprintf("Play episode %d", episode.Number),
 			Description: fmt.Sprintf("AniList %d", episode.MediaID), Score: 1, Icon: "media-playback-start",
-			Category: "anime", Actions: []Action{{Name: "play"}},
+			Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}},
 			target: selection{episode: episode, numbered: true},
 		}}}
 	default:
@@ -159,11 +161,21 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 			return false, err.Error()
 		}
 		return true, "Signed out of AniList"
-	case "play", "resume", "watching", "planning", "completed", "open":
+	case "play", "resume", "watching", "planning", "completed", openAniList:
 	default:
 		return false, fmt.Sprintf("Unsupported action %q", message.Action)
 	}
 	target := message.target
+	if message.Action == openAniList {
+		mediaID := target.mediaID
+		if mediaID == 0 {
+			mediaID = target.episode.MediaID
+		}
+		if err := p.service.OpenMedia(ctx, mediaID); err != nil {
+			return false, err.Error()
+		}
+		return true, "Opened AniList page"
+	}
 	if (message.Action == "play") != (target.episode.Number > 0) {
 		return false, "Action is unavailable for this result"
 	}
@@ -173,12 +185,6 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 			return false, err.Error()
 		}
 		return true, fmt.Sprintf("Moved to AniList %s list", message.Action)
-	}
-	if message.Action == "open" {
-		if err := p.service.OpenMedia(ctx, target.mediaID); err != nil {
-			return false, err.Error()
-		}
-		return true, "Opened AniList page"
 	}
 	if target.mediaID != 0 {
 		if err := p.service.ResumeMedia(ctx, target.mediaID); err != nil {
@@ -231,6 +237,7 @@ func (p *Plugin) continueWatching(ctx context.Context) Payload {
 func (p *Plugin) mediaActions(mediaID int) []Action {
 	actions := []Action{
 		{Name: "resume"},
+		{Name: openAniList},
 		{
 			Name: "Episodes", Type: "open", Title: "Episodes",
 			Destination: &Destination{Plugin: p.pluginID, Text: fmt.Sprintf("episodes %d", mediaID)},
@@ -243,7 +250,6 @@ func (p *Plugin) mediaActions(mediaID int) []Action {
 			Action{Name: "completed", Type: "keep_open"},
 		)
 	}
-	actions = append(actions, Action{Name: "open"})
 	return actions
 }
 
