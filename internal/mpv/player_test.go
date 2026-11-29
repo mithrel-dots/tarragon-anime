@@ -88,7 +88,7 @@ func TestPlayerRequiresAndUsesIPC(t *testing.T) {
 		"--config-dir=" + filepath.Join(configHome, "mpv"),
 		"--profile=anime",
 		"--idle=yes",
-		"--force-window=yes",
+		"--force-window=no",
 		"--input-ipc-server=",
 	} {
 		if !strings.Contains(joined, expected) {
@@ -355,6 +355,9 @@ func TestPlayerScopesSubtitlesAndEventsWithRealMPV(t *testing.T) {
 	}
 	if ended := expect(EventEndFile, id); ended.Reason != "eof" {
 		t.Fatalf("natural end event = %+v", ended)
+	}
+	if data, err := session.(*Session).command(ctx, "get_property", "force-window"); err != nil || string(data) != "true" {
+		t.Fatalf("force-window after first load = %s, error = %v; want yes so the idle window stays open", data, err)
 	}
 }
 

@@ -85,7 +85,10 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 		"--config-dir="+p.configDir,
 		"--no-terminal",
 		"--idle=yes",
-		"--force-window=yes",
+		// Forcing the window before the first video crashes gpu-next under
+		// Wayland colour management ("CM Surface already exists"), so it is
+		// enabled after the first file loads; see keepWindow.
+		"--force-window=no",
 		"--input-ipc-server="+socket,
 	)
 
@@ -108,6 +111,7 @@ func (p *Player) Play(ctx context.Context, stream Stream, title string, start fl
 		return nil, fmt.Errorf("connect mpv IPC: %w", err)
 	}
 	session := newSession(conn, cmd, socket, p.logger)
+	session.windowPending = true
 	go session.dispatchEvents()
 	go session.readIPC()
 	go session.wait(exited)
@@ -178,6 +182,7 @@ type Session struct {
 	// These describe the file currently being read from the IPC stream.
 	readingEntryID int64
 	fileLoaded     bool
+	windowPending  bool
 
 	writeMu chan struct{}
 	mu      sync.Mutex
@@ -412,6 +417,10 @@ func (s *Session) handleEvent(message ipcMessage) {
 	case "file-loaded":
 		s.logger.Printf("mpv event=file-loaded")
 		s.fileLoaded = true
+		if s.windowPending {
+			s.windowPending = false
+			go s.keepWindow()
+		}
 		s.emit(Event{Type: EventFileLoaded, EntryID: s.readingEntryID})
 	case "end-file":
 		if message.FileError == "" {
@@ -453,6 +462,16 @@ func (s *Session) handleEvent(message ipcMessage) {
 		case "duration":
 			s.emit(Event{Type: EventDuration, EntryID: s.readingEntryID, Value: *value})
 		}
+	}
+}
+
+// keepWindow keeps the window open while idle between episodes. At file-loaded
+// the video chain exists, so mpv does not create a placeholder window first.
+func (s *Session) keepWindow() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := s.command(ctx, "set_property", "force-window", "yes"); err != nil {
+		s.logger.Printf("mpv keep window: %v", err)
 	}
 }
 
