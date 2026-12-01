@@ -27,11 +27,11 @@ func TestPlaybackActionProgress(t *testing.T) {
 				var err error
 				switch action {
 				case "play":
-					err = service.Play(ctx, mediaID, 1)
+					err = service.Play(ctx, mediaID, 1, "")
 				case "play episode":
 					err = service.PlayEpisode(ctx, Episode{MediaID: mediaID, Number: 1})
 				case "resume":
-					err = service.ResumeMedia(ctx, mediaID)
+					err = service.ResumeMedia(ctx, mediaID, "")
 				}
 				if err != nil {
 					t.Fatal(err)

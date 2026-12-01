@@ -6,6 +6,9 @@ Anime playback for Tarragon with AniList metadata and mpv.
 
 - Choose **Episodes** on a title to browse episodes in order. In a launcher
   with navigation support, Back returns to the previous view.
+- Choose **Choose provider** on a title or episode to play it from one specific
+  provider, even one missing from your config. That playback keeps the
+  provider for the next episodes; your config is not changed.
 - Move a title to **watching**, **planning**, or **completed** without closing
   the list. Tarragon refreshes the list after a successful move.
 - Leave `@anime` open to see Continue Watching update when playback progress

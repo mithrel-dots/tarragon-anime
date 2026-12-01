@@ -14,10 +14,11 @@ const openAniList = "Open on AniList"
 type animeService interface {
 	Search(context.Context, string) ([]anime.Media, error)
 	Episodes(context.Context, int) ([]anime.Episode, error)
-	Play(context.Context, int, int) error
+	Play(context.Context, int, int, string) error
 	PlayEpisode(context.Context, anime.Episode) error
 	ContinueWatching(context.Context, int) ([]anime.Resume, error)
-	ResumeMedia(context.Context, int) error
+	ResumeMedia(context.Context, int, string) error
+	Providers() []string
 	List(context.Context, string) ([]anime.ListItem, error)
 	SetListStatus(context.Context, int, string) error
 	OpenMedia(context.Context, int) error
@@ -33,6 +34,7 @@ type selection struct {
 	episode  anime.Episode
 	mediaID  int
 	numbered bool
+	provider string
 }
 
 type Plugin struct {
@@ -87,7 +89,7 @@ func (p *Plugin) Request(ctx context.Context, _, text string) Payload {
 			results = append(results, Result{
 				ID: episode.ResultID(), Label: fmt.Sprintf("Episode %d", episode.Number),
 				Description: episode.Title, Score: resultScore(index), Icon: "media-playback-start",
-				Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}},
+				Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}, p.chooseProvider(episode.MediaID, episode.Number)},
 				target: selection{episode: episode},
 			})
 		}
@@ -130,9 +132,27 @@ func (p *Plugin) Request(ctx context.Context, _, text string) Payload {
 		return Payload{Results: []Result{{
 			ID: episode.ResultID(), Label: fmt.Sprintf("Play episode %d", episode.Number),
 			Description: fmt.Sprintf("AniList %d", episode.MediaID), Score: 1, Icon: "media-playback-start",
-			Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}},
+			Category: "anime", Actions: []Action{{Name: "play"}, {Name: openAniList}, p.chooseProvider(episode.MediaID, episode.Number)},
 			target: selection{episode: episode, numbered: true},
 		}}}
+	case anime.CommandProviders:
+		names := p.service.Providers()
+		results := make([]Result, 0, len(names))
+		for index, name := range names {
+			result := Result{
+				ID: fmt.Sprintf("provider:%s:%d:%d", name, query.MediaID, query.Episode), Label: name,
+				Description: fmt.Sprintf("Play episode %d with %s", query.Episode, name),
+				Score:       resultScore(index), Icon: "media-playback-start", Category: "anime",
+				Actions: []Action{{Name: "play"}},
+				target:  selection{episode: anime.Episode{MediaID: query.MediaID, Number: query.Episode}, numbered: true, provider: name},
+			}
+			if query.Episode == 0 {
+				result.Description, result.Actions = "Resume with "+name, []Action{{Name: "resume"}}
+				result.target = selection{mediaID: query.MediaID, provider: name}
+			}
+			results = append(results, result)
+		}
+		return Payload{Ordered: true, Results: results}
 	default:
 		return errorPayload(fmt.Errorf("unsupported query"))
 	}
@@ -187,7 +207,7 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 		return true, fmt.Sprintf("Moved to AniList %s list", message.Action)
 	}
 	if target.mediaID != 0 {
-		if err := p.service.ResumeMedia(ctx, target.mediaID); err != nil {
+		if err := p.service.ResumeMedia(ctx, target.mediaID, target.provider); err != nil {
 			p.logger.Printf("resume failed result_id=%s error=%v", message.ResultID, err)
 			return false, err.Error()
 		}
@@ -195,7 +215,7 @@ func (p *Plugin) Select(ctx context.Context, message Message) (bool, string) {
 	}
 	var err error
 	if target.numbered {
-		err = p.service.Play(ctx, target.episode.MediaID, target.episode.Number)
+		err = p.service.Play(ctx, target.episode.MediaID, target.episode.Number, target.provider)
 	} else {
 		err = p.service.PlayEpisode(ctx, target.episode)
 	}
@@ -242,6 +262,7 @@ func (p *Plugin) mediaActions(mediaID int) []Action {
 			Name: "Episodes", Type: "open", Title: "Episodes",
 			Destination: &Destination{Plugin: p.pluginID, Text: fmt.Sprintf("episodes %d", mediaID)},
 		},
+		p.chooseProvider(mediaID, 0),
 	}
 	if p.service.SignedIn() {
 		actions = append(actions,
@@ -251,6 +272,18 @@ func (p *Plugin) mediaActions(mediaID int) []Action {
 		)
 	}
 	return actions
+}
+
+// chooseProvider opens the provider list; without an episode it resumes.
+func (p *Plugin) chooseProvider(mediaID, episode int) Action {
+	text := fmt.Sprintf("providers %d", mediaID)
+	if episode > 0 {
+		text = fmt.Sprintf("providers %d %d", mediaID, episode)
+	}
+	return Action{
+		Name: "Choose provider", Type: "open", Title: "Choose provider",
+		Destination: &Destination{Plugin: p.pluginID, Text: text},
+	}
 }
 
 func aniListRef(mediaID int) *ResultRef {

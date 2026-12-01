@@ -15,6 +15,7 @@ const (
 	CommandLogin
 	CommandLogout
 	CommandList
+	CommandProviders
 )
 
 type Query struct {
@@ -78,6 +79,22 @@ func ParseQuery(input string) (Query, error) {
 			return Query{}, err
 		}
 		return Query{Command: CommandPlay, MediaID: mediaID, Episode: episode}, nil
+	case "providers":
+		// Without an episode, the chosen provider resumes the anime.
+		if len(fields) != 2 && len(fields) != 3 {
+			return Query{}, fmt.Errorf("usage: providers <anilist-id> [episode]")
+		}
+		mediaID, err := positiveInt(fields[1], "AniList ID")
+		if err != nil {
+			return Query{}, err
+		}
+		query := Query{Command: CommandProviders, MediaID: mediaID}
+		if len(fields) == 3 {
+			if query.Episode, err = positiveInt(fields[2], "episode"); err != nil {
+				return Query{}, err
+			}
+		}
+		return query, nil
 	default:
 		return Query{Command: CommandSearch, Text: input}, nil
 	}

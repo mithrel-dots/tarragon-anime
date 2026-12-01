@@ -50,7 +50,7 @@ func TestPlayInvalidatesResolvedProviderOnFailure(t *testing.T) {
 				"allanime": primary, "animepahe": fallback,
 			}, player, nil, nil, nil, config, nil)
 			defer service.Close()
-			err := service.Play(t.Context(), 154587, 1)
+			err := service.Play(t.Context(), 154587, 1, "")
 			if !errors.Is(err, player.err) {
 				t.Fatalf("Play() error = %v, want %v", err, player.err)
 			}
@@ -213,7 +213,7 @@ func TestOfflineAniListUsesCachedMedia(t *testing.T) {
 	if _, err := service.Episodes(t.Context(), 154587); err != nil {
 		t.Fatalf("cached Episodes() error = %v", err)
 	}
-	if err := service.ResumeMedia(t.Context(), 154587); err != nil {
+	if err := service.ResumeMedia(t.Context(), 154587, ""); err != nil {
 		t.Fatalf("cached ResumeMedia() error = %v", err)
 	}
 	if player.plays != 1 {
@@ -240,7 +240,7 @@ func TestResumeMediaRejectsUnlistedSavedEpisode(t *testing.T) {
 			service := NewService(metadata, &episodeValueProvider{}, player, state, nil, nil, DefaultConfig(), nil)
 			t.Cleanup(service.Close)
 
-			err := service.ResumeMedia(t.Context(), mediaID)
+			err := service.ResumeMedia(t.Context(), mediaID, "")
 			if err == nil || !strings.Contains(err.Error(), "saved episode 2 is not listed") || player.plays != 0 {
 				t.Fatalf("ResumeMedia() = %v; playback calls = %d", err, player.plays)
 			}

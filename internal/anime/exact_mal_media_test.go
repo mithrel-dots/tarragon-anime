@@ -76,7 +76,7 @@ func TestPlayRejectsAniPubRedirectToAnotherMALEpisode(t *testing.T) {
 			if err != nil || len(streams) != 1 {
 				t.Fatalf("fixture did not resolve ordinary playback: %+v, %v", streams, err)
 			}
-			err = service.Play(t.Context(), mediaID, 2)
+			err = service.Play(t.Context(), mediaID, 2, "")
 			if stage != "matching" {
 				if err == nil || !strings.Contains(err.Error(), "anipub: streams_failed") || player.stream.URL != "" {
 					t.Fatalf("Play() = %v, launched stream = %q", err, player.stream.URL)

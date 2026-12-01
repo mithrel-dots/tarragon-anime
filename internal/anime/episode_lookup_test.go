@@ -222,7 +222,7 @@ func TestPlayOutOfListRequiresExactMALAndPlayableMedia(t *testing.T) {
 			if err := service.PlayEpisode(t.Context(), Episode{MediaID: mediaID, Number: number}); err == nil || lookups.Load() != 0 || streams.Load() != 0 {
 				t.Fatalf("unlisted PlayEpisode resolved playback: %v", err)
 			}
-			err := service.Play(t.Context(), mediaID, number)
+			err := service.Play(t.Context(), mediaID, number, "")
 			if tc.wantPlay {
 				if err != nil || player.plays != 1 {
 					t.Fatalf("Play() = %v, launches = %d", err, player.plays)

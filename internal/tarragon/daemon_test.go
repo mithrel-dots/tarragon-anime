@@ -837,7 +837,7 @@ func (s *liveResumeService) ContinueWatching(ctx context.Context, limit int) ([]
 	return nil, nil
 }
 
-func (s *liveResumeService) ResumeMedia(_ context.Context, mediaID int) error {
+func (s *liveResumeService) ResumeMedia(_ context.Context, mediaID int, _ string) error {
 	s.resumedMedia <- mediaID
 	return nil
 }

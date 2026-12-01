@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,6 +130,9 @@ type activePlayback struct {
 	pending  []pendingEpisode
 	loaded   bool
 	malID    int
+	// provider pins every episode of this playback to one provider; empty
+	// races the configured providers.
+	provider string
 
 	startPosition  float64
 	position       float64
@@ -446,8 +451,9 @@ func (s *Service) ContinueWatching(ctx context.Context, limit int) ([]Resume, er
 	return result, nil
 }
 
-// ResumeMedia continues an anime from the last watched episode.
-func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
+// ResumeMedia continues an anime from the last watched episode. A non-empty
+// provider replaces the configured providers for the whole playback.
+func (s *Service) ResumeMedia(ctx context.Context, mediaID int, provider string) error {
 	streamlog.ReportActionProgress(ctx, "Finding episode…")
 	episodes, err := s.Episodes(ctx, mediaID)
 	if err != nil {
@@ -474,7 +480,12 @@ func (s *Service) ResumeMedia(ctx context.Context, mediaID int) error {
 	if len(episodes) == 0 {
 		return fmt.Errorf("no episodes are available for AniList %d", mediaID)
 	}
-	return s.playEpisode(ctx, episodes, index, nil)
+	return s.playEpisode(ctx, episodes, index, nil, provider)
+}
+
+// Providers lists every provider playback can be pinned to, configured or not.
+func (s *Service) Providers() []string {
+	return slices.Sorted(maps.Keys(s.providers))
 }
 
 func (s *Service) Episodes(ctx context.Context, mediaID int) ([]Episode, error) {
@@ -544,7 +555,7 @@ func (s *Service) refreshEpisodes(ctx context.Context, mediaID int) ([]Episode, 
 	return result, media, nil
 }
 
-func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int) error {
+func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int, provider string) error {
 	episode := Episode{MediaID: mediaID, Number: episodeNumber}
 	if mediaID <= 0 || episodeNumber <= 0 {
 		return fmt.Errorf("invalid episode %s", episode.ResultID())
@@ -555,13 +566,13 @@ func (s *Service) Play(ctx context.Context, mediaID, episodeNumber int) error {
 		return err
 	}
 	if index := episodeIndex(episodes, episodeNumber); index >= 0 {
-		return s.playEpisode(ctx, episodes, index, nil)
+		return s.playEpisode(ctx, episodes, index, nil, provider)
 	}
 	if media.ID != mediaID || media.IDMal <= 0 {
 		return fmt.Errorf("episode %d is not available for AniList %d", episodeNumber, mediaID)
 	}
 	// An exact-ID match can play once without adding an unlisted episode to navigation.
-	return s.playEpisode(ctx, []Episode{episode}, 0, &media)
+	return s.playEpisode(ctx, []Episode{episode}, 0, &media, provider)
 }
 
 func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
@@ -577,12 +588,12 @@ func (s *Service) PlayEpisode(ctx context.Context, episode Episode) error {
 	if index < 0 {
 		return fmt.Errorf("episode %d is not available for AniList %d", episode.Number, episode.MediaID)
 	}
-	return s.playEpisode(ctx, episodes, index, nil)
+	return s.playEpisode(ctx, episodes, index, nil, "")
 }
 
-func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int, exactMAL *anilist.Media) error {
+func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int, exactMAL *anilist.Media, provider string) error {
 	streamlog.ReportActionProgress(ctx, "Resolving stream…")
-	stream, episode, err := s.resolveEpisodeStream(ctx, episodes[index], exactMAL)
+	stream, episode, err := s.resolveEpisodeStream(ctx, episodes[index], exactMAL, provider)
 	if err != nil {
 		return err
 	}
@@ -603,6 +614,7 @@ func (s *Service) playEpisode(ctx context.Context, episodes []Episode, index int
 		startPosition: start, position: start, lastSaved: time.Now(),
 		skipped:     make(map[int]bool),
 		malID:       malID,
+		provider:    provider,
 		nextResults: make(chan nextResult, 1),
 	}
 
@@ -800,7 +812,7 @@ func (s *Service) startNextPrefetch(active *activePlayback) {
 	ctx, cancel := context.WithCancel(active.ctx)
 	active.nextPrefetch = &nextPrefetch{generation: generation, cancel: cancel}
 	if !s.launch(func() {
-		stream, resolved, err := s.resolveStream(ctx, target)
+		stream, resolved, err := s.resolveEpisodeStream(ctx, target, nil, active.provider)
 		select {
 		case active.nextResults <- nextResult{generation: generation, episode: resolved, stream: stream, err: err}:
 		case <-ctx.Done():
@@ -1105,7 +1117,7 @@ func (s *Service) navigate(active *activePlayback, delta int, saveCurrent bool) 
 		s.saveProgress(active, false)
 	}
 	episode := active.episodes[target]
-	stream, episode, err := s.resolveStream(active.ctx, episode)
+	stream, episode, err := s.resolveEpisodeStream(active.ctx, episode, nil, active.provider)
 	if err != nil {
 		s.logger.Printf("navigate to episode %d: %v", episode.Number, err)
 		_ = active.session.ShowText(active.ctx, "Could not resolve episode "+fmt.Sprint(episode.Number))
@@ -1287,10 +1299,10 @@ func (s *Service) invalidateStreams(episode Episode) {
 }
 
 func (s *Service) resolveStream(ctx context.Context, episode Episode) (mpv.Stream, Episode, error) {
-	return s.resolveEpisodeStream(ctx, episode, nil)
+	return s.resolveEpisodeStream(ctx, episode, nil, "")
 }
 
-func (s *Service) resolveEpisodeStream(ctx context.Context, episode Episode, exactMAL *anilist.Media) (mpv.Stream, Episode, error) {
+func (s *Service) resolveEpisodeStream(ctx context.Context, episode Episode, exactMAL *anilist.Media, pinned string) (mpv.Stream, Episode, error) {
 	ctx = streamlog.WithResolution(ctx, s.logger, episode.MediaID, episode.Number, s.config.Translation)
 	ctx, cancel := context.WithCancelCause(ctx)
 	stopRootCancel := context.AfterFunc(s.rootCtx, func() { cancel(context.Cause(s.rootCtx)) })
@@ -1306,6 +1318,9 @@ func (s *Service) resolveEpisodeStream(ctx context.Context, episode Episode, exa
 		return mpv.Stream{}, episode, err
 	}
 	names := s.providerNames()
+	if pinned != "" {
+		names = []string{pinned}
+	}
 	if len(names) == 0 {
 		return mpv.Stream{}, episode, fmt.Errorf("no configured provider can serve episode %d", episode.Number)
 	}

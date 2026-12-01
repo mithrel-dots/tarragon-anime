@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,6 +109,29 @@ func TestPlaybackFallsBackWhenProviderCatalogueFails(t *testing.T) {
 	_, resolved, err := service.resolveStream(t.Context(), episodes[0])
 	if err != nil || resolved.Provider != "animepahe" {
 		t.Fatalf("resolveStream() = %#v, %v", resolved, err)
+	}
+}
+
+func TestPinnedProviderServesWholePlayback(t *testing.T) {
+	config := DefaultConfig()
+	config.Providers, config.AutoNext = []string{"allanime"}, false
+	session := newFakeSession()
+	player := &stackTestPlayer{session: session}
+	service := NewServiceWithProviders(&cachingAniList{}, map[string]provider.Client{
+		"allanime":  stackTestProvider{name: "allanime", numbers: []int{1, 2}, streamURL: "https://video.test/configured.m3u8"},
+		"animepahe": stackTestProvider{name: "animepahe", numbers: []int{1, 2}, streamURL: "https://video.test/pinned.m3u8"},
+	}, player, nil, nil, nil, config, nil)
+	defer service.Close()
+	if got := service.Providers(); !slices.Equal(got, []string{"allanime", "animepahe"}) {
+		t.Fatalf("Providers() = %q", got)
+	}
+	if err := service.Play(t.Context(), 154587, 1, "animepahe"); err != nil || player.stream.URL != "https://video.test/pinned.m3u8" {
+		t.Fatalf("Play() = %v, stream %q; want the pinned provider", err, player.stream.URL)
+	}
+	session.events <- mpv.Event{Type: mpv.EventNext}
+	waitFor(t, func() bool { return session.loadCount() == 1 })
+	if url := session.lastLoad().stream.URL; url != "https://video.test/pinned.m3u8" {
+		t.Fatalf("next episode stream = %q; want the pinned provider", url)
 	}
 }
 

@@ -13,6 +13,7 @@ type fakeAnimeService struct {
 	played    anime.Episode
 	numbered  anime.Episode
 	resumed   int
+	provider  string
 	signedIn  bool
 	loggedIn  bool
 	loggedOut bool
@@ -46,10 +47,12 @@ func (f *fakeAnimeService) ContinueWatching(context.Context, int) ([]anime.Resum
 	}}, nil
 }
 
-func (f *fakeAnimeService) ResumeMedia(_ context.Context, mediaID int) error {
-	f.resumed = mediaID
+func (f *fakeAnimeService) ResumeMedia(_ context.Context, mediaID int, provider string) error {
+	f.resumed, f.provider = mediaID, provider
 	return nil
 }
+
+func (f *fakeAnimeService) Providers() []string { return []string{"allanime", "anipub"} }
 
 func (f *fakeAnimeService) List(context.Context, string) ([]anime.ListItem, error) {
 	return f.list, nil
@@ -76,8 +79,8 @@ func (f *fakeAnimeService) Episodes(context.Context, int) ([]anime.Episode, erro
 	}, nil
 }
 
-func (f *fakeAnimeService) Play(_ context.Context, mediaID, number int) error {
-	f.numbered = anime.Episode{MediaID: mediaID, Number: number}
+func (f *fakeAnimeService) Play(_ context.Context, mediaID, number int, provider string) error {
+	f.numbered, f.provider = anime.Episode{MediaID: mediaID, Number: number}, provider
 	return nil
 }
 
@@ -127,6 +130,35 @@ func TestPluginOpensOrderedEpisodes(t *testing.T) {
 	}
 }
 
+func TestPluginPlaysWithChosenProvider(t *testing.T) {
+	service := &fakeAnimeService{}
+	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
+	episodes := plugin.Request(t.Context(), "episodes", "episodes 154587")
+	choose := episodes.Results[0].Actions[2]
+	if choose.Type != "open" || choose.Destination == nil || choose.Destination.Text != "providers 154587 4" {
+		t.Fatalf("episode provider action = %#v", choose)
+	}
+	payload := plugin.Request(t.Context(), "providers", choose.Destination.Text)
+	if !payload.Ordered || len(payload.Results) != 2 || payload.Results[1].Label != "anipub" {
+		t.Fatalf("provider payload = %#v", payload)
+	}
+	ok, text := selectFromPayload(t.Context(), plugin, payload, Message{QueryID: "providers", ResultID: payload.Results[1].ID, Action: "play"})
+	if !ok || service.numbered != (anime.Episode{MediaID: 154587, Number: 4}) || service.provider != "anipub" {
+		t.Fatalf("Select() = %t, %q, played %+v with %q", ok, text, service.numbered, service.provider)
+	}
+
+	search := plugin.Request(t.Context(), "search", "frieren")
+	choose = search.Results[0].Actions[3]
+	if choose.Destination == nil || choose.Destination.Text != "providers 154587" {
+		t.Fatalf("title provider action = %#v", choose)
+	}
+	payload = plugin.Request(t.Context(), "providers", choose.Destination.Text)
+	ok, text = selectFromPayload(t.Context(), plugin, payload, Message{QueryID: "providers", ResultID: payload.Results[0].ID, Action: "resume"})
+	if !ok || service.resumed != 154587 || service.provider != "allanime" {
+		t.Fatalf("Select() = %t, %q, resumed %d with %q", ok, text, service.resumed, service.provider)
+	}
+}
+
 func TestPluginRejectsUnadmittedSelection(t *testing.T) {
 	plugin := NewPlugin(&fakeAnimeService{}, "custom-plugin", log.New(io.Discard, "", 0))
 	success, _ := plugin.Select(t.Context(), Message{QueryID: "old", ResultID: "auth:login", Action: "login"})
@@ -140,7 +172,7 @@ func TestPluginPlaysNumberedRequestOnlyOnOfferedSelection(t *testing.T) {
 	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
 	payload := plugin.Request(t.Context(), "current", "play 154587 4")
 	if payload.Ordered || len(payload.Results) != 1 || payload.Results[0].ID != "episode:154587:4" ||
-		len(payload.Results[0].Actions) != 2 || payload.Results[0].Actions[0].Name != "play" {
+		len(payload.Results[0].Actions) != 3 || payload.Results[0].Actions[0].Name != "play" {
 		t.Fatalf("numbered suggestion = %#v", payload.Results)
 	}
 	for _, message := range []Message{
@@ -218,11 +250,11 @@ func TestPluginAuthenticatedMediaActions(t *testing.T) {
 	service := &fakeAnimeService{signedIn: true}
 	plugin := NewPlugin(service, "anime", log.New(io.Discard, "", 0))
 	payload := plugin.Request(t.Context(), "search-query", "frieren")
-	if len(payload.Results[0].Actions) != 6 {
+	if len(payload.Results[0].Actions) != 7 {
 		t.Fatalf("actions = %#v", payload.Results[0].Actions)
 	}
 	for index, action := range []string{"watching", "planning", "completed"} {
-		resultAction := payload.Results[0].Actions[index+3]
+		resultAction := payload.Results[0].Actions[index+4]
 		if resultAction.Name != action || resultAction.Type != "keep_open" {
 			t.Fatalf("action = %#v, want %s keep_open", resultAction, action)
 		}
